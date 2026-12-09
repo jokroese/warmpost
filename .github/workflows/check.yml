@@ -1,0 +1,17 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - run: mise run setup
+      - run: mise run check

@@ -1,0 +1,61 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 24px;
+}
+main {
+  max-width: 900px;
+  margin: auto;
+}
+h1 {
+  font-size: 1.5rem;
+}
+h2 {
+  font-size: 1.1rem;
+}
+.workspace {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 32px;
+}
+fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+label {
+  display: block;
+  margin: 16px 0 4px;
+}
+input:not([type="file"]),
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+}
+textarea {
+  resize: vertical;
+}
+input[type="file"] {
+  max-width: 100%;
+}
+button {
+  margin: 12px 8px 0 0;
+  padding: 4px 10px;
+  font: inherit;
+}
+.preview {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid;
+}
+li {
+  margin-bottom: 12px;
+}
+li p {
+  margin: 4px 0;
+}
+[role="alert"] {
+  color: #b00020;
+}

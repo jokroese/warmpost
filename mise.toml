@@ -1,0 +1,21 @@
+[tools]
+node = "24.21.0"
+pnpm = "10.34.6"
+
+[tasks]
+setup = [
+  "uv sync --locked",
+  "pnpm --dir frontend install --frozen-lockfile",
+  "pnpm --dir frontend run build",
+]
+serve = "uv run --locked python -m warmpost"
+frontend-dev = "pnpm --dir frontend run dev"
+check = [
+  "uv run --locked ruff check backend",
+  "uv run --locked ruff format --check backend",
+  "uv run --locked pyright backend",
+  "uv run --locked pytest",
+  "pnpm --dir frontend run check",
+  "pnpm --dir frontend run typecheck",
+  "pnpm --dir frontend run build",
+]
