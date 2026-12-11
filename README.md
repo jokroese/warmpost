@@ -1,37 +1,40 @@
 # Warmpost
 
-If fax met social media. Send images and text to your friends, family and lovers to be printed by their thermal printers.
+If fax met social media. Send text and images to a thermal printer from anywhere.
 
-## Run locally
+The experiment has a Svelte composer, a Rust web server with a SQLite inbox and renderer, and Rust firmware for an ESP32-S3 SuperMini. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
 
-Install [uv](https://docs.astral.sh/uv/) and [mise](https://mise.jdx.dev/), then run from the repository root:
+## Run the web app locally
+
+Install [mise](https://mise.jdx.dev/), Rust 1.98.1 and Node 24. Then run from the repository root:
 
 ```sh
 mise install
 mise run setup
-mise run serve
 ```
 
-Open <http://127.0.0.1:8000>. Without a printer, preview and queueing work, but queued posts stay queued. Cancel test posts before enabling printing. The server binds to localhost and has no authentication; keep it local.
-
-## Connect a printer
-
-Warmpost calls the CLI in an existing Thermal Lab checkout. Set `WARMPOST_LAB_ROOT` to that checkout and `WARMPOST_PRINTER` to a printer already registered there. No driver code is copied into this repository.
+Set the values described in [.env.example](.env.example) in your shell or a private environment file. Generate an Argon2id password hash with `cargo run --locked --manifest-path backend/Cargo.toml -- hash-password`; it reads the password from standard input. For example, `python3 -c 'from getpass import getpass; print(getpass())' | cargo run --locked --manifest-path backend/Cargo.toml -- hash-password` prompts without placing the password in the command line. Generate the independent session secret and device token with `openssl rand -hex 32`.
 
 ```sh
-export WARMPOST_LAB_ROOT=/absolute/path/to/thermal-lab
-export WARMPOST_PRINTER=cat-pd01-01
+export WARMPOST_ORIGIN=http://127.0.0.1:8000
+export WARMPOST_PASSWORD_HASH='your Argon2id hash'
+export WARMPOST_SESSION_SECRET='64 hexadecimal characters'
+export WARMPOST_DEVICE_TOKEN='a separate random token of at least 32 characters'
 mise run serve
 ```
 
-You can instead copy `.env.example` to `.env` and run `uv run --locked --env-file .env python -m warmpost`. Keep the Mac awake, stop other printer receivers and run only one backend process. An interrupted attempt is marked uncertain and is never retried automatically: check the paper before composing another post. Printer attempts are separated by a five minute cooldown by default (`WARMPOST_COOLDOWN`, in seconds).
+Open <http://127.0.0.1:8000>. The server stores the inbox in `.data/` by default. `mise run frontend-dev` starts Vite for interface development and proxies API calls to the Rust server. Its source and local queue are separate from the earlier Python prototype in `backend/warmpost/`.
 
-## Develop and check
+## Receiver and deployment
 
-For live frontend changes, run `mise run frontend-dev` in another terminal. Vite proxies `/api` to the backend on port 8000.
+See the receiver instructions in [experiments](experiments/) for building, flashing and private provisioning. The ESP32-S3 SuperMini target has 4 MB flash. USB power is external, and the PD01 must be switched on manually.
+
+Deploy the single-container app through [Coolify](docs/coolify.md). Mount `/var/lib/warmpost` persistently, configure an HTTPS domain and supply the secrets as runtime variables. The Python printer worker is a retained local reference and is not used by the hosted service.
+
+## Check
 
 ```sh
 mise run check
 ```
 
-The commands behind these tasks are in [mise.toml](mise.toml). Run `uv run --locked pre-commit install` for local Ruff and Biome hooks. CI runs all checks. Backend tests use a fake printer; physical printing still needs an observed hardware trial.
+This runs the Rust server tests and the frontend checks. Physical printing still needs a paper observation; a server status of “Sent to printer” only confirms that the BLE operation completed. The older Python prototype remains available for renderer comparison through `mise run legacy-check`.

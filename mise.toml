@@ -4,18 +4,22 @@ pnpm = "10.34.6"
 
 [tasks]
 setup = [
-  "uv sync --locked",
   "pnpm --dir frontend install --frozen-lockfile",
   "pnpm --dir frontend run build",
+  "cargo build --locked --manifest-path backend/Cargo.toml",
 ]
-serve = "uv run --locked python -m warmpost"
+serve = "cargo run --locked --manifest-path backend/Cargo.toml"
 frontend-dev = "pnpm --dir frontend run dev"
 check = [
+  "cargo fmt --check --manifest-path backend/Cargo.toml",
+  "cargo test --locked --manifest-path backend/Cargo.toml",
+  "pnpm --dir frontend run check",
+  "pnpm --dir frontend run typecheck",
+  "pnpm --dir frontend run build",
+]
+legacy-check = [
   "uv run --locked ruff check backend",
   "uv run --locked ruff format --check backend",
   "uv run --locked pyright backend",
   "uv run --locked pytest",
-  "pnpm --dir frontend run check",
-  "pnpm --dir frontend run typecheck",
-  "pnpm --dir frontend run build",
 ]
