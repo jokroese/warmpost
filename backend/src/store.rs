@@ -2,6 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{ApiError, Result, render::Raster};
@@ -18,8 +19,29 @@ pub struct Store {
 }
 
 #[derive(Serialize, Debug)]
+pub struct Printer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub last_contact: Option<i64>,
+}
+
+impl Printer {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            enabled: row.get("enabled")?,
+            last_contact: row.get("last_contact")?,
+        })
+    }
+}
+
+#[derive(Serialize, Debug)]
 pub struct Job {
     pub id: String,
+    pub printer_id: String,
+    pub printer_name: String,
     pub created: i64,
     pub state: String,
     pub detail: &'static str,
@@ -43,6 +65,8 @@ impl Job {
         };
         Ok(Self {
             id: row.get("id")?,
+            printer_id: row.get("printer_id")?,
+            printer_name: row.get("printer_name")?,
             created: row.get("created")?,
             can_cancel: state == "queued" && !claimed,
             can_resolve: state == "uncertain" && !resolved,
@@ -88,11 +112,36 @@ impl ReportState {
 }
 
 impl Store {
-    pub fn open(path: PathBuf) -> Result<Self> {
+    pub fn open(path: PathBuf, legacy_token: &str) -> Result<Self> {
         let store = Self { path };
-        let connection = store.connect()?;
+        let mut connection = store.connect()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
-        connection.execute_batch(
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => Self::migrate_printers(&tx, legacy_token)?,
+            1 => (),
+            _ => {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "This database needs a newer version of Warmpost.",
+                ));
+            }
+        }
+        tx.commit()?;
+        Ok(store)
+    }
+
+    fn migrate_printers(tx: &Transaction<'_>, legacy_token: &str) -> Result<()> {
+        if !(32..=128).contains(&legacy_token.len())
+            || !legacy_token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(ApiError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "WARMPOST_DEVICE_TOKEN must contain 32 to 128 printable ASCII characters without whitespace.",
+            ));
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS deliveries (
                 id TEXT PRIMARY KEY,
                 created INTEGER NOT NULL,
@@ -110,23 +159,46 @@ impl Store {
                 sha256 TEXT NOT NULL,
                 raster BLOB
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS one_claimed_delivery ON deliveries(claimed)
-                WHERE claimed = 1 AND state IN ('queued', 'received', 'attempting');
-            CREATE INDEX IF NOT EXISTS delivery_queue ON deliveries(state, created);
             CREATE INDEX IF NOT EXISTS delivery_cleanup ON deliveries(finished)
                 WHERE raster IS NOT NULL;
             CREATE TABLE IF NOT EXISTS sessions (
                 id BLOB PRIMARY KEY,
                 expires INTEGER NOT NULL
-            );",
+            );
+            CREATE TABLE printers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                token_digest BLOB NOT NULL UNIQUE CHECK (length(token_digest)=32),
+                last_contact INTEGER
+            );
+            ALTER TABLE deliveries ADD COLUMN printer_id TEXT REFERENCES printers(id);
+            DROP INDEX IF EXISTS one_claimed_delivery;
+            DROP INDEX IF EXISTS delivery_queue;
+            CREATE UNIQUE INDEX claimed_by_printer ON deliveries(printer_id)
+                WHERE claimed=1 AND state IN ('queued', 'received', 'attempting');
+            CREATE INDEX delivery_queue ON deliveries(printer_id, state, created);
+            CREATE INDEX pending_expiry ON deliveries(expires) WHERE state='queued' AND claimed=0;
+            CREATE VIEW jobs AS
+                SELECT d.id, d.created, d.state, d.claimed, d.resolved, d.printer_id,
+                       p.name AS printer_name, d.rowid AS sequence
+                FROM deliveries d JOIN printers p ON p.id=d.printer_id;",
         )?;
-        Ok(store)
+        tx.execute("INSERT INTO printers (id, name, token_digest) VALUES ('default', 'Default printer', ?1)",
+            [Sha256::digest(legacy_token).as_slice()])?;
+        tx.execute(
+            "UPDATE deliveries SET printer_id='default' WHERE state!='draft'",
+            [],
+        )?;
+        tx.pragma_update(None, "user_version", 1)?;
+        Ok(())
     }
 
     fn connect(&self) -> Result<Connection> {
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         Ok(connection)
     }
 
@@ -136,6 +208,78 @@ impl Store {
         let result = task(&transaction)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    pub fn printers(&self) -> Result<Vec<Printer>> {
+        let connection = self.connect()?;
+        let mut statement =
+            connection.prepare("SELECT * FROM printers ORDER BY name COLLATE NOCASE, id")?;
+        Ok(statement
+            .query_map([], Printer::read)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn printer_name(name: &str) -> Result<&str> {
+        let name = name.trim();
+        if !(1..=60).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "Enter a printer name of 1 to 60 printable characters.",
+            ));
+        }
+        Ok(name)
+    }
+
+    pub fn create_printer(&self, name: &str, token_digest: &[u8; 32]) -> Result<Printer> {
+        let name = Self::printer_name(name)?;
+        self.connect()?
+            .query_row(
+                "INSERT INTO printers (id, name, token_digest) VALUES (?1, ?2, ?3) RETURNING *",
+                params![Uuid::new_v4().to_string(), name, token_digest],
+                Printer::read,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn update_printer(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<Printer> {
+        let name = name.map(Self::printer_name).transpose()?;
+        self.connect()?
+            .query_row(
+                "UPDATE printers SET name=coalesce(?2,name), enabled=coalesce(?3,enabled)
+             WHERE id=?1 RETURNING *",
+                params![id, name, enabled],
+                Printer::read,
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::missing("Printer not found."))
+    }
+
+    pub fn rotate_printer(&self, id: &str, token_digest: &[u8; 32]) -> Result<Printer> {
+        self.connect()?
+            .query_row(
+                "UPDATE printers SET token_digest=?2 WHERE id=?1 RETURNING *",
+                params![id, token_digest],
+                Printer::read,
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::missing("Printer not found."))
+    }
+
+    pub fn device_printer(&self, token: &str, now: i64) -> Result<String> {
+        self.connect()?
+            .query_row(
+                "UPDATE printers SET last_contact=max(coalesce(last_contact, ?2), ?2)
+             WHERE token_digest=?1 RETURNING id",
+                params![Sha256::digest(token).as_slice(), now],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ApiError::unauthorised("Device authentication required."))
     }
 
     pub fn ready(&self) -> Result<()> {
@@ -234,29 +378,37 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn submit(&self, id: &str, now: i64) -> Result<Job> {
+    pub fn submit(&self, id: &str, printer_id: &str, now: i64) -> Result<Job> {
         self.write(|tx| {
             Self::expire_queue(tx, now)?;
-            let existing = tx.query_row(
-                "SELECT * FROM deliveries WHERE id=?1 AND (state!='draft' OR created>?2)",
-                params![id, now - DRAFT_LIFETIME],
-                Job::read,
-            ).optional()?.ok_or_else(|| ApiError::missing("Preview not found. Make a new preview."))?;
-            if existing.state != "draft" {
-                return Ok(existing);
+            if let Some(job) = tx.query_row("SELECT * FROM jobs WHERE id=?1", [id], Job::read).optional()? {
+                if job.printer_id != printer_id {
+                    return Err(ApiError::conflict("This preview was already sent to a different printer."));
+                }
+                return Ok(job);
+            }
+            let enabled: bool = tx.query_row(
+                "SELECT enabled FROM printers WHERE id=?1", [printer_id], |row| row.get(0),
+            ).optional()?.ok_or_else(|| ApiError::missing("Printer not found."))?;
+            if !enabled {
+                return Err(ApiError::conflict("This printer is disabled."));
             }
             let queued: i64 = tx.query_row(
-                "SELECT count(*) FROM deliveries WHERE state IN ('queued', 'received', 'attempting')",
-                [], |row| row.get(0),
+                "SELECT count(*) FROM deliveries WHERE printer_id=?1 AND state IN ('queued', 'received', 'attempting')",
+                [printer_id], |row| row.get(0),
             )?;
             if queued >= QUEUE_CAPACITY {
-                return Err(ApiError::limited("The queue is full. Please wait before sending another post."));
+                return Err(ApiError::limited("This printer’s queue is full. Please wait before sending another post."));
             }
-            tx.execute(
-                "UPDATE deliveries SET state='queued', created=?2, expires=?3 WHERE id=?1",
-                params![id, now, now + DELIVERY_LIFETIME],
+            let changed = tx.execute(
+                "UPDATE deliveries SET printer_id=?2, state='queued', created=?3, expires=?4
+                 WHERE id=?1 AND state='draft' AND created>?5",
+                params![id, printer_id, now, now + DELIVERY_LIFETIME, now - DRAFT_LIFETIME],
             )?;
-            tx.query_row("SELECT * FROM deliveries WHERE id=?1", [id], Job::read).map_err(Into::into)
+            if changed == 0 {
+                return Err(ApiError::missing("Preview not found. Make a new preview."));
+            }
+            tx.query_row("SELECT * FROM jobs WHERE id=?1", [id], Job::read).map_err(Into::into)
         })
     }
 
@@ -264,8 +416,8 @@ impl Store {
         self.write(|tx| {
             Self::expire_queue(tx, now)?;
             let mut statement = tx.prepare(
-                "SELECT * FROM deliveries WHERE state!='draft'
-                 ORDER BY (state='uncertain' AND resolved=0) DESC, created DESC, rowid DESC LIMIT 10",
+                "SELECT * FROM jobs
+                 ORDER BY (state='uncertain' AND resolved=0) DESC, created DESC, sequence DESC LIMIT 10",
             )?;
             let jobs = statement.query_map([], Job::read)?.collect::<rusqlite::Result<_>>()?;
             Ok(jobs)
@@ -296,7 +448,7 @@ impl Store {
                 [id],
             )?;
             tx.query_row(
-                "SELECT * FROM deliveries WHERE id=?1 AND state='uncertain'",
+                "SELECT * FROM jobs WHERE id=?1 AND state='uncertain'",
                 [id],
                 Job::read,
             )
@@ -305,14 +457,14 @@ impl Store {
         })
     }
 
-    pub fn claim(&self, now: i64) -> Result<Option<Delivery>> {
+    pub fn claim(&self, printer_id: &str, now: i64) -> Result<Option<Delivery>> {
         self.write(|tx| {
             Self::expire_queue(tx, now)?;
             let existing = tx
                 .query_row(
                     "SELECT * FROM deliveries
-                 WHERE claimed=1 AND state IN ('queued', 'received', 'attempting')",
-                    [],
+                 WHERE printer_id=?1 AND claimed=1 AND state IN ('queued', 'received', 'attempting')",
+                    [printer_id],
                     read_delivery,
                 )
                 .optional()?;
@@ -320,8 +472,9 @@ impl Store {
                 return Ok(existing);
             }
             let paused: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE state='uncertain' AND resolved=0)",
-                [],
+                "SELECT NOT enabled OR EXISTS(SELECT 1 FROM deliveries WHERE printer_id=?1 AND state='uncertain' AND resolved=0)
+                 FROM printers WHERE id=?1",
+                [printer_id],
                 |row| row.get(0),
             )?;
             if paused {
@@ -329,8 +482,8 @@ impl Store {
             }
             let next = tx
                 .query_row(
-                    "SELECT * FROM deliveries WHERE state='queued' ORDER BY created, rowid LIMIT 1",
-                    [],
+                    "SELECT * FROM deliveries WHERE printer_id=?1 AND state='queued' ORDER BY created, rowid LIMIT 1",
+                    [printer_id],
                     read_delivery,
                 )
                 .optional()?;
@@ -344,13 +497,20 @@ impl Store {
         })
     }
 
-    pub fn report(&self, id: &str, digest: &str, report: ReportState, now: i64) -> Result<()> {
+    pub fn report(
+        &self,
+        printer_id: &str,
+        id: &str,
+        digest: &str,
+        report: ReportState,
+        now: i64,
+    ) -> Result<()> {
         self.write(|tx| {
             let (state, sha256, expires, received, attempted) = tx
                 .query_row(
                     "SELECT state, sha256, expires, received, attempted
-                 FROM deliveries WHERE id=?1 AND claimed=1",
-                    [id],
+                 FROM deliveries WHERE id=?1 AND printer_id=?2 AND claimed=1",
+                    params![id, printer_id],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,

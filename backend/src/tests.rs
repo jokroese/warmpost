@@ -35,11 +35,11 @@ impl TestDir {
     }
 
     fn store(&self) -> Store {
-        Store::open(self.0.join("test.sqlite3")).unwrap()
+        Store::open(self.0.join("test.sqlite3"), DEVICE_TOKEN).unwrap()
     }
 
     fn router(&self) -> Router {
-        let auth = Auth::new(ORIGIN, HASH.clone(), SECRET, DEVICE_TOKEN).unwrap();
+        let auth = Auth::new(ORIGIN, HASH.clone(), SECRET).unwrap();
         super::router(Arc::new(App::new(self.store(), auth)), self.0.clone())
     }
 }
@@ -240,7 +240,7 @@ async fn renders_submits_reopens_and_replays_with_identical_pixels() {
     let preview = image::load_from_memory(&body(preview).await)
         .unwrap()
         .into_luma8();
-    let job = json!({"preview_id": id});
+    let job = json!({"preview_id": id, "printer_id": "default"});
     let sent = request(&app, "POST", "/api/jobs", Some(job.clone()), &browser).await;
     assert_eq!(response_json(sent).await["id"], id);
     drop(app);
@@ -343,7 +343,7 @@ fn text_raster() -> render::Raster {
 
 fn queue(store: &Store, at: i64) -> String {
     let id = store.create_preview(text_raster(), at).unwrap();
-    assert!(store.submit(&id, at).unwrap().can_cancel);
+    assert!(store.submit(&id, "default", at).unwrap().can_cancel);
     id
 }
 
@@ -354,61 +354,88 @@ fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
     let at = 100;
     let first = queue(&store, at);
     let second = queue(&store, at + 1);
-    let claimed = store.claim(at + 2).unwrap().unwrap();
+    let claimed = store.claim("default", at + 2).unwrap().unwrap();
     assert_eq!(claimed.id, first);
     assert_eq!(claimed.state, "queued");
     let digest = claimed.raster.sha256;
     store
-        .report(&first, &digest, ReportState::Received, at + 3)
+        .report("default", &first, &digest, ReportState::Received, at + 3)
         .unwrap();
-    assert_eq!(store.claim(at + 3).unwrap().unwrap().state, "received");
+    assert_eq!(
+        store.claim("default", at + 3).unwrap().unwrap().state,
+        "received"
+    );
     store
-        .report(&first, &digest, ReportState::Uncertain, at + 4)
+        .report("default", &first, &digest, ReportState::Uncertain, at + 4)
         .unwrap();
-    assert!(store.claim(at + 5).unwrap().is_none());
+    assert!(store.claim("default", at + 5).unwrap().is_none());
     assert!(!store.resolve(&first).unwrap().can_resolve);
-    assert_eq!(store.claim(at + 6).unwrap().unwrap().id, second);
+    assert_eq!(store.claim("default", at + 6).unwrap().unwrap().id, second);
     let expired_at = at + store::DELIVERY_LIFETIME + 1;
-    assert_eq!(store.claim(expired_at).unwrap().unwrap().id, second);
+    assert_eq!(
+        store.claim("default", expired_at).unwrap().unwrap().id,
+        second
+    );
     store
-        .report(&second, &digest, ReportState::Received, expired_at)
+        .report(
+            "default",
+            &second,
+            &digest,
+            ReportState::Received,
+            expired_at,
+        )
         .unwrap();
     assert_eq!(
         store
-            .report(&second, &digest, ReportState::Attempting, expired_at)
+            .report(
+                "default",
+                &second,
+                &digest,
+                ReportState::Attempting,
+                expired_at
+            )
             .unwrap_err()
             .status,
         StatusCode::CONFLICT,
     );
     store
-        .report(&second, &digest, ReportState::Expired, expired_at)
+        .report(
+            "default",
+            &second,
+            &digest,
+            ReportState::Expired,
+            expired_at,
+        )
         .unwrap();
     let later = expired_at + 8 * 24 * 3600;
     store.cleanup(later).unwrap();
     assert!(store.raster(&first, later).unwrap().is_none());
-    assert_eq!(store.submit(&first, later).unwrap().state, "uncertain");
+    assert_eq!(
+        store.submit(&first, "default", later).unwrap().state,
+        "uncertain"
+    );
     store
-        .report(&first, &digest, ReportState::Uncertain, later)
+        .report("default", &first, &digest, ReportState::Uncertain, later)
         .unwrap();
     store
-        .report(&second, &digest, ReportState::Expired, later)
+        .report("default", &second, &digest, ReportState::Expired, later)
         .unwrap();
-    assert!(store.claim(later).unwrap().is_none());
+    assert!(store.claim("default", later).unwrap().is_none());
 
     let cancelled = queue(&store, later);
     assert!(store.cancel(&cancelled, later).unwrap());
     assert!(store.cancel(&cancelled, later).unwrap());
-    assert!(store.claim(later).unwrap().is_none());
+    assert!(store.claim("default", later).unwrap().is_none());
     let unclaimed = queue(&store, later);
     assert!(
         store
-            .claim(later + store::DELIVERY_LIFETIME)
+            .claim("default", later + store::DELIVERY_LIFETIME)
             .unwrap()
             .is_none()
     );
     assert_eq!(
         store
-            .submit(&unclaimed, later + store::DELIVERY_LIFETIME)
+            .submit(&unclaimed, "default", later + store::DELIVERY_LIFETIME)
             .unwrap()
             .state,
         "expired"
@@ -422,7 +449,7 @@ fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
     for time in 100..108 {
         let id = queue(&store, time);
         let (claim, cancel) = std::thread::scope(|scope| {
-            let claim = scope.spawn(|| store.claim(time).unwrap());
+            let claim = scope.spawn(|| store.claim("default", time).unwrap());
             let cancel = scope.spawn(|| store.cancel(&id, time).unwrap());
             (claim.join().unwrap(), cancel.join().unwrap())
         });
@@ -430,10 +457,318 @@ fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
         if let Some(delivery) = claim {
             assert_eq!(delivery.id, id);
             store
-                .report(&id, &delivery.raster.sha256, ReportState::Failed, time)
+                .report(
+                    "default",
+                    &id,
+                    &delivery.raster.sha256,
+                    ReportState::Failed,
+                    time,
+                )
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn migrates_existing_deliveries_sessions_and_receiver_once() {
+    let dir = TestDir::new();
+    let path = dir.0.join("test.sqlite3");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE deliveries (
+            id TEXT PRIMARY KEY, created INTEGER NOT NULL, state TEXT NOT NULL,
+            claimed INTEGER DEFAULT 0, resolved INTEGER DEFAULT 0, received INTEGER DEFAULT 0,
+            attempted INTEGER DEFAULT 0, expires INTEGER, finished INTEGER,
+            height INTEGER NOT NULL, sha256 TEXT NOT NULL, raster BLOB
+         );
+         CREATE UNIQUE INDEX one_claimed_delivery ON deliveries(claimed)
+            WHERE claimed=1 AND state IN ('queued','received','attempting');
+         CREATE INDEX delivery_queue ON deliveries(state,created);
+         CREATE TABLE sessions(id BLOB PRIMARY KEY, expires INTEGER NOT NULL);
+         INSERT INTO sessions VALUES(zeroblob(32), 1000);
+         INSERT INTO deliveries VALUES('inflight',1,'attempting',1,0,1,1,1000,NULL,1,'ink',x'01');
+         INSERT INTO deliveries VALUES('tombstone',2,'sent',1,0,1,1,1000,3,1,'ink',NULL);
+         INSERT INTO deliveries VALUES('draft',3,'draft',0,0,0,0,NULL,NULL,1,'ink',x'01');",
+        )
+        .unwrap();
+    drop(connection);
+    let store = dir.store();
+    assert!(store.has_session(&[0; 32], 10).unwrap());
+    let jobs = store.recent(10).unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.printer_id == "default"));
+    assert_eq!(store.device_printer(DEVICE_TOKEN, 10).unwrap(), "default");
+    let replay = store.claim("default", 10).unwrap().unwrap();
+    assert_eq!(
+        (replay.id.as_str(), replay.state.as_str()),
+        ("inflight", "attempting")
+    );
+    assert_eq!(replay.raster.bytes, [1]);
+    assert!(store.raster("tombstone", 10).unwrap().is_none());
+    let other = store.create_printer("Kitchen", &[3; 32]).unwrap();
+    store.submit("draft", &other.id, 10).unwrap();
+    assert_eq!(store.claim(&other.id, 10).unwrap().unwrap().id, "draft");
+    store
+        .report("default", "inflight", "ink", ReportState::Sent, 11)
+        .unwrap();
+    store
+        .rotate_printer("default", &Sha256::digest("rotated-token").into())
+        .unwrap();
+    drop(store);
+    let reopened = dir.store();
+    assert_eq!(reopened.printers().unwrap().len(), 2);
+    assert_eq!(
+        reopened
+            .device_printer(DEVICE_TOKEN, 12)
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        reopened.device_printer("rotated-token", 12).unwrap(),
+        "default"
+    );
+    assert_eq!(reopened.claim(&other.id, 12).unwrap().unwrap().id, "draft");
+}
+
+#[test]
+fn queue_capacity_and_uncertainty_are_per_printer() {
+    let dir = TestDir::new();
+    let store = dir.store();
+    let other = store.create_printer("Garden", &[7; 32]).unwrap();
+    for at in 1..=20 {
+        queue(&store, at);
+    }
+    let draft = store.create_preview(text_raster(), 21).unwrap();
+    assert_eq!(
+        store.submit(&draft, "default", 21).unwrap_err().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    store.submit(&draft, &other.id, 21).unwrap();
+    let active = store.claim("default", 22).unwrap().unwrap();
+    store
+        .report(
+            "default",
+            &active.id,
+            &active.raster.sha256,
+            ReportState::Received,
+            22,
+        )
+        .unwrap();
+    store
+        .report(
+            "default",
+            &active.id,
+            &active.raster.sha256,
+            ReportState::Uncertain,
+            22,
+        )
+        .unwrap();
+    assert!(store.claim("default", 23).unwrap().is_none());
+    let independent = store.claim(&other.id, 23).unwrap().unwrap();
+    assert_eq!(independent.id, draft);
+    assert_eq!(
+        store
+            .report(
+                "default",
+                &draft,
+                &independent.raster.sha256,
+                ReportState::Failed,
+                24
+            )
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    store.resolve(&active.id).unwrap();
+    assert_ne!(store.claim("default", 25).unwrap().unwrap().id, active.id);
+}
+
+#[test]
+fn competing_sends_bind_a_preview_to_one_printer() {
+    let dir = TestDir::new();
+    let store = dir.store();
+    let other = store.create_printer("Hall", &[7; 32]).unwrap();
+    let draft = store.create_preview(text_raster(), 1).unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| store.submit(&draft, "default", 2));
+        let b = scope.spawn(|| store.submit(&draft, &other.id, 2));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
+    assert_eq!(loser.unwrap_err().status, StatusCode::CONFLICT);
+    let job = winner.unwrap();
+    assert_eq!(store.submit(&draft, &job.printer_id, 3).unwrap().id, draft);
+    let jobs = store.recent(3).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].printer_id, job.printer_id);
+}
+
+#[tokio::test]
+async fn manages_receiver_tokens_and_finishes_disabled_printer_claims() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    let (cookie, csrf) = sign_in(&app).await;
+    let browser = [
+        ("cookie", cookie.as_str()),
+        ("x-csrf-token", csrf.as_str()),
+        ("origin", ORIGIN),
+    ];
+    let create = || Some(json!({"name":"  Kitchen  "}));
+    assert_eq!(
+        request(&app, "POST", "/api/printers", create(), &browser[..1])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let printer =
+        response_json(request(&app, "POST", "/api/printers", create(), &browser).await).await;
+    assert_eq!(printer["name"], "Kitchen");
+    let id = printer["id"].as_str().unwrap();
+    let path = format!("/api/printers/{id}");
+    let auth_header = format!("Bearer {}", printer["token"].as_str().unwrap());
+    let device = [("authorization", auth_header.as_str())];
+    assert_eq!(
+        request(&app, "GET", "/api/printers", None, &device)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let store = dir.store();
+    let timestamp = now();
+    let draft = store.create_preview(text_raster(), timestamp).unwrap();
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/jobs",
+            Some(json!({"preview_id":draft})),
+            &browser
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let job = response_json(
+        request(
+            &app,
+            "POST",
+            "/api/jobs",
+            Some(json!({"preview_id":draft,"printer_id":id})),
+            &browser,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(job["printer_id"], id);
+    assert_eq!(job["printer_name"], "Kitchen");
+    let claim = request(&app, "POST", "/api/device/claim", None, &device).await;
+    assert_eq!(claim.headers()["x-delivery-id"], draft);
+    let digest = claim.headers()["x-raster-sha256"].to_str().unwrap();
+    let next = store.create_preview(text_raster(), timestamp).unwrap();
+    store.submit(&next, id, timestamp).unwrap();
+    let status = response_json(
+        request(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({"enabled":false,"name":"Pantry"})),
+            &browser,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["name"], "Pantry");
+    assert!(status["last_contact"].is_i64());
+    assert!(status.get("token").is_none());
+    let unsent = store.create_preview(text_raster(), timestamp).unwrap();
+    assert_eq!(
+        store.submit(&unsent, id, timestamp).unwrap_err().status,
+        StatusCode::CONFLICT
+    );
+    let rotated = response_json(
+        request(
+            &app,
+            "POST",
+            &format!("{path}/rotate"),
+            Some(json!({})),
+            &browser,
+        )
+        .await,
+    )
+    .await;
+    assert_ne!(rotated["token"], printer["token"]);
+    assert_eq!(
+        request(&app, "POST", "/api/device/claim", None, &device)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let new_header = format!("Bearer {}", rotated["token"].as_str().unwrap());
+    let new_device = [("authorization", new_header.as_str())];
+    assert_eq!(
+        request(&app, "POST", "/api/device/claim", None, &new_device)
+            .await
+            .headers()["x-delivery-id"],
+        draft
+    );
+    let report_path = format!("/api/device/jobs/{draft}/report");
+    let failed = json!({"state":"failed","sha256":digest});
+    let legacy = format!("Bearer {DEVICE_TOKEN}");
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &report_path,
+            Some(failed.clone()),
+            &[("authorization", &legacy)]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "POST", &report_path, Some(failed), &new_device)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "POST", "/api/device/claim", None, &new_device)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(
+            &app,
+            "PATCH",
+            &path,
+            Some(json!({"enabled":true})),
+            &browser
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "POST", "/api/device/claim", None, &new_device)
+            .await
+            .headers()["x-delivery-id"],
+        next
+    );
+    let printers = response_json(request(&app, "GET", "/api/printers", None, &browser).await).await;
+    assert_eq!(printers.as_array().unwrap().len(), 2);
+    assert!(
+        printers
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("token").is_none() && p.get("token_digest").is_none())
+    );
 }
 
 fn raster_from_image(format: ImageFormat, image: DynamicImage) -> render::Raster {
