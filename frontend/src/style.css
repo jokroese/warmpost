@@ -59,3 +59,21 @@ li p {
 [role="alert"] {
   color: #b00020;
 }
+header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+header button {
+  flex-shrink: 0;
+}
+.sign-in {
+  max-width: 22rem;
+}
+.workspace section {
+  min-width: 0;
+}
+#jobs-title {
+  margin-top: 2rem;
+}

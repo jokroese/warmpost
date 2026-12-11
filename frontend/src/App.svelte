@@ -1,161 +1,378 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  type Job = { id: string; created: number; state: string; detail: string };
-  let ready = false;
-  let configured = false;
-  let text = '';
-  let name = '';
-  let image: string | null = null;
-  let imageName = '';
-  let imageInput: HTMLInputElement;
-  let previewId = '';
-  let previewUrl = '';
-  let busy = false;
-  let error = '';
-  let notice = '';
-  let jobs: Job[] = [];
-  const labels: Record<string, string> = {
-    queued: 'Queued', attempting: 'Sending to printer', sent: 'Sent to printer',
-    uncertain: 'Needs attention', failed: 'Needs attention', cancelled: 'Cancelled'
+  import { onMount, tick } from "svelte";
+
+  type Screen = "connecting" | "unavailable" | "signed-out" | "signed-in";
+  type Session = { csrf_token: string };
+  type Job = {
+    id: string;
+    created: number;
+    state: string;
+    detail: string;
+    can_cancel: boolean;
+    can_resolve: boolean;
   };
 
-  async function api(path: string, init: RequestInit = {}) {
-    const response = await fetch('/api' + path, { ...init, headers: {
-      'Content-Type': 'application/json', ...init.headers
-    }});
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      throw new Error(typeof body.detail === 'string' ? body.detail : 'Something went wrong. Please try again.');
+  class ApiError extends Error {
+    status: number;
+
+    constructor(status: number, message: string) {
+      super(message);
+      this.status = status;
     }
-    return response;
   }
-  async function refresh() {
-    const response = await api('/jobs');
-    jobs = await response.json();
+
+  const jobLabels: Record<string, string> = {
+    queued: "Queued",
+    received: "Received by the printer receiver",
+    attempting: "Sending to printer",
+    sent: "Sent to printer",
+    uncertain: "Print outcome uncertain",
+    failed: "Delivery failed",
+    cancelled: "Cancelled",
+    expired: "Expired",
+  };
+  const jobDate = new Intl.DateTimeFormat("en-GB", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+  let screen: Screen = "connecting";
+  let password = "";
+  let csrfToken = "";
+  let text = "";
+  let name = "";
+  let image: string | null = null;
+  let imageName = "";
+  let imageInput: HTMLInputElement;
+  let previewHeading: HTMLHeadingElement;
+  let previewId = "";
+  let previewUrl = "";
+  let busy = false;
+  let error = "";
+  let notice = "";
+  let jobs: Job[] = [];
+  let jobsError = "";
+  let jobsLoaded = false;
+  let jobsRefreshing = false;
+  let jobsRequest = 0;
+
+  function errorMessage(failure: unknown) {
+    return failure instanceof Error ? failure.message : "Something went wrong. Please try again.";
   }
-  async function connect() {
-    error = '';
+
+  async function api(path: string, init: RequestInit = {}, authenticated = true) {
+    const token = csrfToken;
+    const headers = new Headers(init.headers);
+    if (init.body) headers.set("Content-Type", "application/json");
+    if (authenticated && init.method && init.method !== "GET") {
+      headers.set("X-CSRF-Token", token);
+    }
+    const response = await fetch("/api" + path, { ...init, headers, cache: "no-store" });
+    if (response.ok) return response;
+
+    if (response.status === 401 && authenticated && token && token === csrfToken) {
+      endSession();
+      error = "Your session ended. Sign in again to continue.";
+      throw new ApiError(401, error);
+    }
+
+    const body = await response.json().catch(() => ({}));
+    throw new ApiError(
+      response.status,
+      typeof body?.detail === "string" ? body.detail : "Something went wrong. Please try again.",
+    );
+  }
+
+  async function refreshJobs() {
+    const request = ++jobsRequest;
+    jobsRefreshing = true;
     try {
-      const response = await api('/status');
-      configured = (await response.json()).printer_configured;
-      ready = true;
-      await refresh();
-    } catch (e) { error = (e as Error).message; }
+      const response = await api("/jobs");
+      const latest: Job[] = await response.json();
+      if (request === jobsRequest) {
+        jobs = latest;
+        jobsError = "";
+        jobsLoaded = true;
+      }
+    } catch {
+      if (request === jobsRequest) {
+        jobsError = "Could not refresh the jobs. Warmpost will try again.";
+      }
+    } finally {
+      if (request === jobsRequest) jobsRefreshing = false;
+    }
   }
+
+  async function startSession(response: Response) {
+    const session: Session = await response.json();
+    csrfToken = session.csrf_token;
+    screen = "signed-in";
+    await refreshJobs();
+  }
+
+  function endSession() {
+    csrfToken = "";
+    jobsRequest++;
+    jobs = [];
+    jobsLoaded = false;
+    jobsRefreshing = false;
+    jobsError = "";
+    text = "";
+    name = "";
+    removeImage();
+    screen = "signed-out";
+  }
+
+  async function connect() {
+    screen = "connecting";
+    error = "";
+    try {
+      await startSession(await api("/session", {}, false));
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 401) {
+        screen = "signed-out";
+      } else {
+        screen = "unavailable";
+        error = errorMessage(failure);
+      }
+    }
+  }
+
+  async function run(action: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    notice = "";
+    error = "";
+    try {
+      await action();
+    } catch (failure) {
+      error = errorMessage(failure);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function signIn(event: SubmitEvent) {
+    event.preventDefault();
+    void run(async () => {
+      const response = await api("/session", {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      }, false);
+      password = "";
+      await startSession(response);
+    });
+  }
+
+  function signOut() {
+    return run(async () => {
+      await api("/session", { method: "DELETE" });
+      endSession();
+    });
+  }
+
   function invalidate() {
-    previewId = '';
+    previewId = "";
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    previewUrl = '';
-    notice = '';
-    error = '';
+    previewUrl = "";
+    notice = "";
+    error = "";
   }
-  async function chooseImage(event: Event) {
-    invalidate();
-    const file = (event.target as HTMLInputElement).files?.[0];
+
+  function removeImage() {
     image = null;
-    imageName = '';
+    imageName = "";
+    if (imageInput) imageInput.value = "";
+    invalidate();
+  }
+
+  function chooseImage(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    invalidate();
+    image = null;
+    imageName = "";
     if (!file) return;
     if (file.size > 5 * 1024 * 1024) {
-      error = 'Choose a photo smaller than 5 MB.';
-      imageInput.value = '';
+      input.value = "";
+      error = "Choose an image up to 5 MB.";
       return;
     }
-    busy = true;
-    try {
-      image = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error('This photo could not be read.'));
-        reader.readAsDataURL(file);
+    return run(async () => {
+      const token = csrfToken;
+      try {
+        const result = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(new Error("This image could not be read."));
+          reader.readAsDataURL(file);
+        });
+        if (token !== csrfToken) return;
+        image = result;
+        imageName = file.name;
+      } catch (failure) {
+        input.value = "";
+        throw failure;
+      }
+    });
+  }
+
+  function preview() {
+    return run(async () => {
+      const token = csrfToken;
+      const response = await api("/previews", {
+        method: "POST",
+        body: JSON.stringify({ text, name, image }),
       });
-      imageName = file.name;
-    } catch (e) { error = (e as Error).message; }
-    finally { busy = false; }
-  }
-  function removeImage() {
-    image = null; imageName = ''; imageInput.value = ''; invalidate();
-  }
-  async function preview() {
-    busy = true; error = ''; notice = '';
-    try {
-      const response = await api('/previews', { method: 'POST', body: JSON.stringify({ text, name, image }) });
-      const draft = await response.json();
+      const draft: { id: string } = await response.json();
       const pixels = await api(`/previews/${draft.id}.png`);
+      const raster = await pixels.blob();
+      if (token !== csrfToken) return;
       if (previewUrl) URL.revokeObjectURL(previewUrl);
-      previewUrl = URL.createObjectURL(await pixels.blob());
+      previewUrl = URL.createObjectURL(raster);
       previewId = draft.id;
-    } catch (e) { error = (e as Error).message; }
-    finally { busy = false; }
+      await tick();
+      previewHeading?.focus();
+    });
   }
-  async function send() {
+
+  function send() {
     if (!previewId) return;
-    busy = true; error = '';
-    try {
-      await api('/jobs', { method: 'POST', body: JSON.stringify({ preview_id: previewId }) });
-      text = ''; image = null; imageName = ''; imageInput.value = '';
-      invalidate();
-      notice = configured ? 'Queued.' : 'Queued. Printing is not configured.';
-      await refresh();
-    } catch (e) { error = (e as Error).message; }
-    finally { busy = false; }
+    return run(async () => {
+      await api("/jobs", { method: "POST", body: JSON.stringify({ preview_id: previewId }) });
+      text = "";
+      removeImage();
+      notice = "Queued for printing.";
+      await refreshJobs();
+    });
   }
-  async function cancel(id: string) {
-    try { await api(`/jobs/${id}/cancel`, { method: 'POST' }); await refresh(); }
-    catch (e) { error = (e as Error).message; }
+
+  function updateJob(id: string, action: "cancel" | "resolve") {
+    return run(async () => {
+      await api(`/jobs/${id}/${action}`, { method: "POST" });
+      notice = action === "cancel" ? "Job cancelled." : "Job marked as checked.";
+      await refreshJobs();
+    });
   }
+
   onMount(() => {
     void connect();
-    const timer = setInterval(() => { if (ready) void refresh().catch(() => {}); }, 3000);
-    return () => { clearInterval(timer); if (previewUrl) URL.revokeObjectURL(previewUrl); };
+    const timer = setInterval(() => {
+      if (screen === "signed-in" && !busy && !jobsRefreshing) void refreshJobs();
+    }, 3000);
+    return () => {
+      clearInterval(timer);
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
   });
 </script>
 
 <svelte:head><title>Warmpost</title></svelte:head>
 
 <main>
-  <h1>Warmpost</h1>
-  <p>If fax met social media.</p>
-  {#if !ready}
-    <p>Connecting…</p>
+  <header>
+    <div>
+      <h1>Warmpost</h1>
+      <p>If fax met social media.</p>
+    </div>
+    {#if screen === "signed-in"}
+      <button type="button" disabled={busy} onclick={signOut}>Sign out</button>
+    {/if}
+  </header>
+
+  {#if error}<p role="alert">{error}</p>{/if}
+  {#if notice}<p role="status">{notice}</p>{/if}
+
+  {#if screen === "connecting"}
+    <p role="status">Connecting…</p>
+  {:else if screen === "unavailable"}
+    <button type="button" onclick={connect}>Try again</button>
+  {:else if screen === "signed-out"}
+    <form class="sign-in" onsubmit={signIn}>
+      <h2>Sign in</h2>
+      <label for="password">Shared password</label>
+      <input
+        id="password"
+        type="password"
+        autocomplete="current-password"
+        bind:value={password}
+        disabled={busy}
+        required
+      />
+      <button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+    </form>
   {:else}
-    {#if !configured}<p>Printing is not configured. Posts will stay queued.</p>{/if}
-    {#if notice}<p role="status">{notice}</p>{/if}
     <div class="workspace">
-      <section aria-label="Compose post">
+      <section aria-labelledby="compose-title">
+        <h2 id="compose-title">Compose a post</h2>
         <fieldset disabled={busy}>
           <label for="message">Text</label>
           <textarea id="message" rows="8" bind:value={text} oninput={invalidate}></textarea>
           <label for="photo">Image (optional, up to 5 MB)</label>
-          <input id="photo" type="file" accept="image/jpeg,image/png,image/webp" bind:this={imageInput} onchange={chooseImage} />
-          {#if imageName}<button type="button" onclick={removeImage}>Remove image</button>{/if}
+          <input
+            id="photo"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            bind:this={imageInput}
+            onchange={chooseImage}
+          />
+          {#if imageName}
+            <button type="button" onclick={removeImage}>Remove image</button>
+          {/if}
           <label for="name">From (optional)</label>
-          <input id="name" maxlength="60" bind:value={name} oninput={invalidate} autocomplete="given-name" />
+          <input
+            id="name"
+            maxlength="60"
+            bind:value={name}
+            oninput={invalidate}
+            autocomplete="given-name"
+          />
         </fieldset>
-        <button disabled={busy || (!text.trim() && !image)} onclick={preview}>{busy ? 'Working…' : 'Preview'}</button>
+        <button type="button" disabled={busy || (!text.trim() && !image)} onclick={preview}>
+          Preview
+        </button>
       </section>
       {#if previewUrl}
-        <section aria-label="Print preview">
-          <h2>Preview</h2>
+        <section aria-labelledby="preview-title">
+          <h2 id="preview-title" tabindex="-1" bind:this={previewHeading}>Print preview</h2>
           <img class="preview" src={previewUrl} alt="Black-and-white print preview" width="384" />
-          <button disabled={!previewId || busy} onclick={send}>Send to printer</button>
+          <button type="button" disabled={busy} onclick={send}>Queue for printing</button>
         </section>
       {/if}
     </div>
-    {#if jobs.length}
-      <section aria-labelledby="jobs-title">
-        <h2 id="jobs-title">Recent jobs</h2>
+
+    <section aria-labelledby="jobs-title">
+      <h2 id="jobs-title">Recent jobs</h2>
+      {#if jobsError}<p role="status">{jobsError}</p>{/if}
+      {#if jobs.length}
         <ul>
           {#each jobs as job (job.id)}
             <li>
-              <time datetime={new Date(job.created * 1000).toISOString()}>{new Date(job.created * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</time>
-              — {labels[job.state] || job.state}
-              {#if job.state === 'queued'}<button onclick={() => cancel(job.id)}>Cancel</button>{/if}
+              <time datetime={new Date(job.created * 1000).toISOString()}>
+                {jobDate.format(job.created * 1000)}
+              </time>
+              · {jobLabels[job.state] || job.state}
+              {#if job.state === "uncertain" && !job.can_resolve} · Checked{/if}
               {#if job.detail}<p>{job.detail}</p>{/if}
+              {#if job.can_cancel}
+                <button type="button" disabled={busy} onclick={() => updateJob(job.id, "cancel")}>
+                  Cancel job
+                </button>
+              {/if}
+              {#if job.can_resolve}
+                <p>Check the printer for this post before marking the job as checked.</p>
+                <button type="button" disabled={busy} onclick={() => updateJob(job.id, "resolve")}>
+                  Mark as checked
+                </button>
+              {/if}
             </li>
           {/each}
         </ul>
-      </section>
-    {/if}
+      {:else if jobsLoaded}
+        <p>No jobs yet.</p>
+      {:else if !jobsError}
+        <p role="status">Loading jobs…</p>
+      {/if}
+    </section>
   {/if}
-  {#if error}<p role="alert">{error}</p>{/if}
 </main>
