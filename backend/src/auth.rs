@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::{ApiError, Result};
@@ -22,7 +22,6 @@ pub struct Auth {
     pub origin: HeaderValue,
     pub password_hash: String,
     key: [u8; 32],
-    device_digest: [u8; 32],
 }
 
 #[derive(Serialize)]
@@ -33,12 +32,7 @@ pub struct Session {
 }
 
 impl Auth {
-    pub fn new(
-        origin: &str,
-        password_hash: String,
-        session_secret: &str,
-        device_token: &str,
-    ) -> anyhow::Result<Self> {
+    pub fn new(origin: &str, password_hash: String, session_secret: &str) -> anyhow::Result<Self> {
         let uri: Uri = origin.parse()?;
         let is_loopback = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
         let authority = uri
@@ -63,16 +57,10 @@ impl Auth {
         hex::decode_to_slice(session_secret, &mut key).map_err(|_| {
             anyhow::anyhow!("WARMPOST_SESSION_SECRET must contain 64 hexadecimal digits")
         })?;
-        anyhow::ensure!(
-            (32..=128).contains(&device_token.len())
-                && device_token.bytes().all(|b| b.is_ascii_graphic()),
-            "WARMPOST_DEVICE_TOKEN must contain 32 to 128 printable ASCII characters without whitespace"
-        );
         Ok(Self {
             origin: origin.parse()?,
             password_hash,
             key,
-            device_digest: Sha256::digest(device_token).into(),
         })
     }
 
@@ -83,17 +71,14 @@ impl Auth {
         Ok(())
     }
 
-    pub fn check_device(&self, headers: &HeaderMap) -> Result<()> {
+    pub fn device_token<'a>(&self, headers: &'a HeaderMap) -> Result<&'a str> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
             .filter(|token| (32..=128).contains(&token.len()))
             .ok_or_else(|| ApiError::unauthorised("Device authentication required."))?;
-        let digest = Sha256::digest(token);
-        if !bool::from(self.device_digest.ct_eq(digest.as_slice())) {
-            return Err(ApiError::unauthorised("Device authentication required."));
-        }
-        Ok(())
+        std::str::from_utf8(token)
+            .map_err(|_| ApiError::unauthorised("Device authentication required."))
     }
 
     pub fn mint(&self) -> (Session, HeaderValue) {

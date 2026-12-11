@@ -20,7 +20,9 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
@@ -136,6 +138,27 @@ struct Login {
 #[serde(deny_unknown_fields)]
 struct Submit {
     preview_id: String,
+    printer_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePrinter {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatePrinter {
+    name: Option<String>,
+    enabled: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PrinterWithToken {
+    #[serde(flatten)]
+    printer: store::Printer,
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +193,9 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/jobs", get(recent).post(submit))
         .route("/api/jobs/{id}/cancel", post(cancel))
         .route("/api/jobs/{id}/resolve", post(resolve))
+        .route("/api/printers", get(printers).post(create_printer))
+        .route("/api/printers/{id}", axum::routing::patch(update_printer))
+        .route("/api/printers/{id}/rotate", post(rotate_printer))
         .route("/api/device/claim", post(claim))
         .route("/api/device/jobs/{id}/report", post(report))
         .route_service("/", ServeFile::new(static_dir.join("index.html")))
@@ -392,7 +418,77 @@ async fn submit(State(app): State<Arc<App>>, request: Request) -> Result<Json<st
     authenticate(&app, request.headers(), true).await?;
     let body: Submit = read_json(request, SMALL_BODY).await?;
     let id = canonical_id(&body.preview_id, "Preview not found. Make a new preview.")?;
-    Ok(Json(blocking(move || app.store.submit(&id, now())).await?))
+    let printer_id = canonical_id_or_default(&body.printer_id)?;
+    Ok(Json(
+        blocking(move || app.store.submit(&id, &printer_id, now())).await?,
+    ))
+}
+
+fn canonical_id_or_default(value: &str) -> Result<String> {
+    if value == "default" {
+        return Ok(value.to_owned());
+    }
+    canonical_id(value, "Printer not found.")
+}
+
+fn new_device_token() -> (String, [u8; 32]) {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    let digest = Sha256::digest(token.as_bytes()).into();
+    (token, digest)
+}
+
+async fn printers(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<store::Printer>>> {
+    authenticate(&app, &headers, false).await?;
+    Ok(Json(blocking(move || app.store.printers()).await?))
+}
+
+async fn create_printer(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<PrinterWithToken>> {
+    authenticate(&app, request.headers(), true).await?;
+    let CreatePrinter { name } = read_json(request, SMALL_BODY).await?;
+    let (token, digest) = new_device_token();
+    let printer = blocking(move || app.store.create_printer(&name, &digest)).await?;
+    Ok(Json(PrinterWithToken { printer, token }))
+}
+
+async fn update_printer(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Json<store::Printer>> {
+    authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id_or_default(&id)?;
+    let update: UpdatePrinter = read_json(request, SMALL_BODY).await?;
+    if update.name.is_none() && update.enabled.is_none() {
+        return Err(ApiError::conflict("No printer change was supplied."));
+    }
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .update_printer(&id, update.name.as_deref(), update.enabled)
+        })
+        .await?,
+    ))
+}
+
+async fn rotate_printer(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Json<PrinterWithToken>> {
+    authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id_or_default(&id)?;
+    let _: serde_json::Value = read_json(request, SMALL_BODY).await?;
+    let (token, digest) = new_device_token();
+    let printer = blocking(move || app.store.rotate_printer(&id, &digest)).await?;
+    Ok(Json(PrinterWithToken { printer, token }))
 }
 
 async fn recent(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Vec<store::Job>>> {
@@ -424,8 +520,13 @@ async fn resolve(
 }
 
 async fn claim(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
-    app.auth.check_device(&headers)?;
-    let Some(delivery) = blocking(move || app.store.claim(now())).await? else {
+    let token = app.auth.device_token(&headers)?.to_owned();
+    let printer_id = blocking({
+        let store = app.store.clone();
+        move || store.device_printer(&token, now())
+    })
+    .await?;
+    let Some(delivery) = blocking(move || app.store.claim(&printer_id, now())).await? else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let metadata = [
@@ -458,7 +559,12 @@ async fn report(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<StatusCode> {
-    app.auth.check_device(request.headers())?;
+    let token = app.auth.device_token(request.headers())?.to_owned();
+    let printer_id = blocking({
+        let store = app.store.clone();
+        move || store.device_printer(&token, now())
+    })
+    .await?;
     let id = canonical_id(&id, "Delivery not found.")?;
     let Report { sha256, state } = read_json(request, SMALL_BODY).await?;
     if sha256.len() != 64
@@ -470,7 +576,7 @@ async fn report(
             "The raster digest does not match this delivery.",
         ));
     }
-    blocking(move || app.store.report(&id, &sha256, state, now())).await?;
+    blocking(move || app.store.report(&printer_id, &id, &sha256, state, now())).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -486,13 +592,15 @@ async fn main() -> anyhow::Result<()> {
         &origin,
         required("WARMPOST_PASSWORD_HASH")?,
         &required("WARMPOST_SESSION_SECRET")?,
-        &required("WARMPOST_DEVICE_TOKEN")?,
     )?;
     let static_dir =
         env::var_os("WARMPOST_STATIC").map_or_else(|| "frontend/dist".into(), PathBuf::from);
     let data_dir = env::var_os("WARMPOST_DATA").map_or_else(|| ".data".into(), PathBuf::from);
     std::fs::create_dir_all(&data_dir).context("could not create the inbox data directory")?;
-    let store = Store::open(data_dir.join("hosted.sqlite3"))?;
+    let store = Store::open(
+        data_dir.join("hosted.sqlite3"),
+        &required("WARMPOST_DEVICE_TOKEN")?,
+    )?;
     store.cleanup(now())?;
 
     let cleanup_store = store.clone();
