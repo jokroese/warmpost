@@ -360,7 +360,6 @@
                 </button>
               {/if}
               {#if job.can_resolve}
-                <p>Check the printer for this post before marking the job as checked.</p>
                 <button type="button" disabled={busy} onclick={() => updateJob(job.id, "resolve")}>
                   Mark as checked
                 </button>
