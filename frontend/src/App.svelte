@@ -273,7 +273,6 @@
   <header>
     <div>
       <h1>Warmpost</h1>
-      <p>If fax met social media.</p>
     </div>
     {#if screen === "signed-in"}
       <button type="button" disabled={busy} onclick={signOut}>Sign out</button>
