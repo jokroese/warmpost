@@ -1,0 +1,319 @@
+#![no_std]
+#![no_main]
+
+mod clock;
+mod printer;
+mod provision;
+mod relay;
+mod storage;
+
+use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
+use embassy_net::{Runner, StackResources};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use esp_backtrace as _;
+use esp_hal::{
+    clock::CpuClock,
+    interrupt::software::SoftwareInterruptControl,
+    psram::Psram,
+    ram,
+    rng::{Trng, TrngSource},
+    timer::timg::TimerGroup,
+    usb_serial_jtag::UsbSerialJtag,
+};
+use esp_println::println;
+use esp_radio::{
+    ble::controller::BleConnector,
+    wifi::{Config, ControllerConfig, Interface, WifiController, sta::StationConfig},
+};
+use esp_storage::FlashStorage;
+use mbedtls_rs::Tls;
+use static_cell::StaticCell;
+use tinyrlibc as _;
+use trouble_host::prelude::*;
+use warmpost_receiver::delivery::{Key, MAX_BYTES, State};
+
+use crate::{
+    printer::{Ble, BleStack},
+    relay::Relay,
+    storage::Storage,
+};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) {
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 132 * 1024);
+
+    let timg = TimerGroup::new(peripherals.TIMG0);
+    let sw = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    esp_rtos::start(timg.timer0, sw.software_interrupt0);
+
+    let psram = Psram::new(peripherals.PSRAM, Default::default());
+    let (psram_ptr, psram_size) = psram.raw_parts();
+    println!("Warmpost receiver ESP32-S3; PSRAM {psram_size} bytes");
+    assert!(psram_size >= MAX_BYTES, "missing raster PSRAM");
+    // The PSRAM driver owns the mapping for the lifetime of main. The first
+    // MAX_BYTES are reserved solely for the receiver's raster buffer.
+    let raster = unsafe { core::slice::from_raw_parts_mut(psram_ptr, MAX_BYTES) };
+    raster.fill(0);
+
+    let mut storage = Storage::open(FlashStorage::new(peripherals.FLASH)).expect("open journal");
+    if let Some(record) = storage.record()
+        && record.state == State::Attempting
+    {
+        store(&mut storage, record.key, State::Uncertain);
+        println!("RECOVER {} uncertain", record.key.id());
+    }
+
+    let (rx, _) = UsbSerialJtag::new(peripherals.USB_DEVICE)
+        .into_async()
+        .split();
+    let selected = provision::read(rx, &mut storage).await;
+    let _entropy = TrngSource::new(peripherals.RNG, peripherals.ADC1);
+    let entropy = Trng::try_new().expect("initialise hardware entropy");
+    let mut address = [0; 6];
+    entropy.read(&mut address);
+    address[5] |= 0xc0; // BLE static random address for the lifetime of this boot.
+
+    let ble: Ble = ExternalController::new(
+        BleConnector::new(peripherals.BT, Default::default()).expect("start BLE radio"),
+    );
+    static BLE_RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 2>> = StaticCell::new();
+    let resources = BLE_RESOURCES.init_with(HostResources::new);
+    let bluetooth = trouble_host::new(ble, resources).set_random_address(Address::random(address));
+    let Host {
+        central,
+        mut runner,
+        ..
+    } = bluetooth.build();
+    let config = match selected {
+        provision::Selected::Run(config) => config,
+        provision::Selected::Scan => {
+            printer::scan(central, runner).await;
+            core::future::pending::<()>().await;
+            return;
+        }
+    };
+    let peer = config.address().expect("provisioned PD01 address");
+
+    let station = Config::Station(
+        StationConfig::default()
+            .with_ssid(config.wifi_ssid.as_str())
+            .with_password(config.wifi_password.as_str().into()),
+    );
+    let (mut controller, interfaces) = esp_radio::wifi::new(
+        peripherals.WIFI,
+        ControllerConfig::default().with_initial_config(station),
+    )
+    .expect("configure Wi-Fi");
+    controller
+        .set_max_tx_power(80)
+        .expect("set Wi-Fi transmit power");
+
+    static STACK_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
+    let seed = (u64::from(entropy.random()) << 32) | u64::from(entropy.random());
+    let (stack, net) = embassy_net::new(
+        interfaces.station,
+        embassy_net::Config::dhcpv4(Default::default()),
+        STACK_RESOURCES.init_with(StackResources::new),
+        seed,
+    );
+    spawner.spawn(network(net).expect("network task"));
+    spawner.spawn(wifi(controller).expect("Wi-Fi task"));
+
+    println!("NET: waiting for DHCP and SNTP");
+    let epoch = loop {
+        stack.wait_config_up().await;
+        match with_timeout(
+            Duration::from_secs(10),
+            clock::sntp(stack, config.earliest_unix_time, &entropy),
+        )
+        .await
+        {
+            Ok(Some(epoch)) => break epoch,
+            _ => {
+                println!("NET: SNTP unavailable; relay waits");
+                Timer::after_secs(10).await;
+            }
+        }
+    };
+    clock::initialise(epoch);
+    static TLS_ENTROPY: StaticCell<Trng> = StaticCell::new();
+    let tls = Tls::new(TLS_ENTROPY.init(entropy)).expect("initialise TLS");
+    let relay = Relay::new(stack, tls.reference(), &config.host, &config.token);
+
+    println!("READY: verified HTTPS required for {}", config.host);
+    match select(
+        runner.run(),
+        receive(&relay, &mut storage, &bluetooth, central, peer, raster),
+    )
+    .await
+    {
+        Either::First(error) => panic!("BLE host stopped: {error:?}"),
+        Either::Second(never) => match never {},
+    }
+}
+
+#[embassy_executor::task]
+async fn network(mut runner: Runner<'static, Interface<'static>>) {
+    runner.run().await;
+}
+
+#[embassy_executor::task]
+async fn wifi(mut controller: WifiController<'static>) {
+    loop {
+        match controller.connect_async().await {
+            Ok(_) => {
+                println!("NET: Wi-Fi connected");
+                let _ = controller.wait_for_disconnect_async().await;
+                println!("NET: Wi-Fi disconnected");
+            }
+            Err(err) => println!("NET: Wi-Fi connect error {err:?}"),
+        }
+        Timer::after_secs(5).await;
+    }
+}
+
+async fn receive<'stack>(
+    relay: &Relay<'_>,
+    storage: &mut Storage,
+    bluetooth: &'stack BleStack<'stack>,
+    mut central: Central<'stack, Ble, DefaultPacketPool>,
+    peer: Address,
+    raster: &mut [u8],
+) -> core::convert::Infallible {
+    let mut acknowledged = None;
+    // Terminal reports precede the next claim. The last terminal record stays
+    // in flash until a different job is verified, including after a report ACK.
+    loop {
+        if let Some(record) = storage.record()
+            && record.state.terminal()
+            && acknowledged != Some(record)
+        {
+            if report(relay, record.key, record.state).await {
+                acknowledged = Some(record);
+            } else {
+                Timer::after_secs(5).await;
+                continue;
+            }
+        }
+
+        match relay.claim(raster).await {
+            Ok(Some(job)) => {
+                clock::use_authenticated_time(job.server_time);
+                let key = job.key;
+                if let Some(record) = storage.record() {
+                    if record.key.id == key.id && (record.key != key || record.state.terminal()) {
+                        println!("HALT: unexpected repeat or changed raster for {}", key.id());
+                        core::future::pending::<()>().await;
+                    }
+                    if record.key != key && !record.state.terminal() {
+                        println!("HALT: outstanding delivery identity changed");
+                        core::future::pending::<()>().await;
+                    }
+                }
+                if job.server_attempting {
+                    store(storage, key, State::Uncertain);
+                    continue;
+                }
+                if job.expires <= job.server_time {
+                    store(storage, key, State::Expired);
+                    continue;
+                }
+
+                let Some(pixels) = job
+                    .len
+                    .map(|len| &raster[..len])
+                    .filter(|pixels| key.matches(pixels))
+                else {
+                    println!("REJECT {} invalid raster metadata or SHA-256", key.id());
+                    store(storage, key, State::Failed);
+                    continue;
+                };
+                if job.deadline <= Instant::now() {
+                    Timer::after_secs(2).await;
+                    continue;
+                }
+
+                if !matches!(storage.record(), Some(record) if record.key == key && record.state == State::Received)
+                {
+                    store(storage, key, State::Received);
+                }
+                if !report(relay, key, State::Received).await {
+                    Timer::after_secs(5).await;
+                    continue;
+                }
+                let print = printer::print(
+                    bluetooth,
+                    &mut central,
+                    peer,
+                    pixels,
+                    job.deadline,
+                    async || {
+                        if Instant::now() >= job.deadline {
+                            return false;
+                        }
+                        store(storage, key, State::Attempting);
+                        report(relay, key, State::Attempting).await && Instant::now() < job.deadline
+                    },
+                )
+                .await;
+
+                let attempted =
+                    matches!(storage.record(), Some(record) if record.state == State::Attempting);
+                let terminal = match print {
+                    Ok(()) => Some(State::Sent),
+                    Err(error) => {
+                        match error {
+                            printer::Error::Prepare(cause) | printer::Error::Transfer(cause) => {
+                                println!("PD01 {}: {cause}", key.id());
+                            }
+                            printer::Error::Deferred => {}
+                        }
+                        if attempted {
+                            Some(State::Uncertain)
+                        } else if matches!(error, printer::Error::Deferred) {
+                            None
+                        } else {
+                            Some(State::Failed)
+                        }
+                    }
+                };
+                if let Some(state) = terminal {
+                    store(storage, key, state);
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => match error {
+                relay::Error::Status(status) => println!("CLAIM: HTTP {status}"),
+                relay::Error::Tls(error) => println!("CLAIM: TLS {error:?}"),
+                error => println!("CLAIM: {error:?}"),
+            },
+        }
+        Timer::after_secs(5).await;
+    }
+}
+
+fn store(storage: &mut Storage, key: Key, state: State) {
+    storage
+        .save(key, state)
+        .expect("durable delivery journal write");
+    println!("JOURNAL {} {}", key.id(), state.as_str());
+}
+
+async fn report(relay: &Relay<'_>, key: Key, state: State) -> bool {
+    match relay.report(key, state).await {
+        Ok(()) => {
+            println!("REPORT {} {}", key.id(), state.as_str());
+            true
+        }
+        Err(error) => {
+            println!("REPORT {} {} {error:?}", key.id(), state.as_str());
+            false
+        }
+    }
+}

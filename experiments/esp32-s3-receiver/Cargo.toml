@@ -1,0 +1,56 @@
+[package]
+name = "warmpost-receiver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "warmpost-receiver"
+path = "src/main.rs"
+required-features = ["device"]
+test = false
+
+[features]
+device = [
+    "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",
+    "dep:embassy-time", "dep:embedded-io-async", "dep:embedded-storage",
+    "dep:esp-alloc", "dep:esp-backtrace", "dep:esp-bootloader-esp-idf",
+    "dep:esp-hal", "dep:esp-println", "dep:esp-radio", "dep:esp-rtos",
+    "dep:esp-storage", "dep:httparse", "dep:mbedtls-rs", "dep:mbedtls-rs-sys",
+    "dep:rand_core", "dep:static_cell", "dep:tinyrlibc", "dep:trouble-host",
+    "dep:heapless", "dep:serde", "dep:serde-json-core", "dep:time",
+]
+
+[dependencies]
+sha2 = { version = "0.10.9", default-features = false }
+embassy-executor = { version = "0.10", optional = true }
+embassy-futures = { version = "0.1", optional = true }
+embassy-net = { version = "0.9", features = ["dhcpv4", "medium-ethernet", "tcp", "udp", "dns"], optional = true }
+embassy-time = { version = "0.5", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
+embedded-storage = { version = "0.3", optional = true }
+esp-alloc = { version = "0.10", features = ["esp32s3"], optional = true }
+esp-backtrace = { version = "0.19", features = ["esp32s3", "panic-handler", "println"], optional = true }
+esp-bootloader-esp-idf = { version = "0.5", features = ["esp32s3"], optional = true }
+esp-hal = { version = "~1.1.0", features = ["esp32s3", "unstable"], optional = true }
+esp-println = { version = "0.17", features = ["esp32s3"], optional = true }
+esp-radio = { version = "0.18", features = ["esp32s3", "unstable", "wifi", "ble", "coex"], optional = true }
+esp-rtos = { version = "0.3", features = ["esp32s3", "embassy", "esp-radio"], optional = true }
+esp-storage = { version = "0.9", features = ["esp32s3"], optional = true }
+heapless = { version = "0.8", features = ["serde"], optional = true }
+httparse = { version = "1", default-features = false, optional = true }
+mbedtls-rs = { version = "0.4", features = ["hook-wall-clock", "embassy-time", "use-gcc"], optional = true }
+mbedtls-rs-sys = { version = "0.4", optional = true }
+rand_core = { version = "0.10", optional = true }
+serde = { version = "1", default-features = false, features = ["derive"], optional = true }
+serde-json-core = { version = "0.6", optional = true }
+static_cell = { version = "2", optional = true }
+time = { version = "=0.3.47", default-features = false, optional = true }
+tinyrlibc = { version = "0.5", default-features = false, features = ["memchr"], optional = true }
+trouble-host = { version = "0.6", default-features = false, features = ["central", "gatt", "scan", "default-packet-pool", "default-packet-pool-mtu-255"], optional = true }
+
+[profile.release]
+debug = 0
+lto = "fat"
+codegen-units = 1
+opt-level = "s"

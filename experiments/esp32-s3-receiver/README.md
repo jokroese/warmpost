@@ -1,0 +1,116 @@
+# ESP32-S3 receiver experiment
+
+This receiver polls one provisioned Warmpost relay and transmits accepted
+384-dot raster v1 deliveries to one configured PD01 over BLE. It uses
+`no_std` Rust, esp-hal, esp-radio, Embassy, Trouble and the portable Mbed TLS
+library. The ESP-IDF application descriptor and bootloader use Espressif's
+flash image format. The application runs without the ESP-IDF runtime.
+
+## Build and inspect
+
+Use an ESP Xtensa Rust toolchain installed with espup, espflash 4.5, CMake and
+the ESP clang/libclang included by espup. Activate the exported environment
+before building. Keep the Xtensa GCC tools on `PATH` and point `LIBCLANG_PATH` to the
+matching ESP clang `lib` directory if espup leaves either unset.
+
+```sh
+. "$HOME/export-esp.sh"
+cargo +esp build --locked --release -Z build-std=core,alloc \
+  --target xtensa-esp32s3-none-elf --features device
+espflash save-image --chip esp32s3 --flash-size 4mb \
+  --partition-table partitions.csv --target-app-partition factory \
+  target/xtensa-esp32s3-none-elf/release/warmpost-receiver \
+  target/warmpost-receiver.bin
+cargo +stable test --locked --lib
+```
+
+The target is the ESP32-S3 SuperMini with 4 MiB SPI flash and nominal 2 MiB
+PSRAM. On every boot the receiver logs the mapped PSRAM capacity before any
+network or print operation and reserves 75 KiB of it for the raster. The
+partition table reserves two 1.5 MiB application slots and a separate 16 KiB
+non-volatile storage partition. This build runs in the factory slot. The
+second slot is reserved for future use.
+
+## Flash and provision over USB
+
+Use the dedicated USB serial port for the S3. Replace `PORT` with the current
+device path. Retain the partition table across receiver upgrades so the
+delivery journal survives.
+
+```sh
+espflash board-info --port PORT
+espflash flash --chip esp32s3 --port PORT --flash-size 4mb \
+  --partition-table partitions.csv --target-app-partition factory \
+  target/xtensa-esp32s3-none-elf/release/warmpost-receiver
+python3 provision.py PORT --scan
+```
+
+In scan mode the receiver inspects advertisements for 12 seconds. It has no
+Wi-Fi or BLE connection in this mode. Identify the PD01 by comparing scans
+with the printer switched off and on, and record the printed address and
+`public` or `random` address type. Switch the printer on, close other printer
+clients and leave loaded continuous paper in place. The receiver never
+selects the printer by name or signal strength.
+
+Create the ignored `provisioning.json` file with the following fields. The
+provisioning script derives the initial TLS date lower bound from the host's
+clock. A firmware build does not contain credentials.
+
+```json
+{
+  "wifi_ssid": "your-2.4GHz-network",
+  "wifi_password": "your-WPA2-password",
+  "host": "your-warmpost-relay.example",
+  "token": "your-device-bearer-token",
+  "printer_mac": "00:11:22:33:44:55",
+  "printer_address_type": "public"
+}
+```
+
+```sh
+chmod 600 provisioning.json
+python3 provision.py PORT --config provisioning.json
+espflash monitor --port PORT
+```
+
+If the board has already booted, press RESET while `provision.py` waits. A
+configured board accepts USB setup commands during the first five seconds
+after boot. The script never echoes the credential line. The flash stores
+Wi-Fi and device credentials in plaintext, so treat a provisioned board as
+holding those credentials.
+
+## Delivery behaviour
+
+The receiver gets DHCP and makes a bounded SNTP request for its initial TLS
+clock. It checks the reply source, nonce and provisioning date floor. SNTP is
+unauthenticated. Mbed TLS verifies the provisioned DNS hostname, certificate
+validity period and a trust chain to the bundled ISRG Root X1 before sending
+any token. A successful claim contributes authenticated server time, which
+can advance the TLS clock. The receiver checks delivery expiry against the
+server time from the claim and its own monotonic clock, including immediately
+before the BLE stream.
+
+The relay serves a row-major packed raster, one means black and the left-most
+dot is the most significant bit. The receiver validates the metadata and
+computes SHA-256 across the exact bytes. It saves `received` in flash before
+reporting receipt. Following BLE connection, discovery and notification
+subscription, it saves `attempting` and obtains a relay acknowledgement
+before it transmits any of the printer stream.
+
+The journal alternates between two flash sectors with generation numbers and
+SHA-256-protected records. A boot with a pending `attempting` record persists
+`uncertain` and reports it without reconnecting to the printer. A server claim
+in `attempting` also yields `uncertain`, even if the local journal was lost.
+Terminal reports are retried idempotently. A journal with an ambiguous
+generation or no intact record after corruption requires inspection.
+
+The PD01 client discovers the GATT service containing both AE01 and AE02.
+It subscribes to AE02, writes the Thermal Lab reference stream to AE01 without
+response, paces writes by at least 20 ms, checks fragmented notifications
+and obeys AE flow control. It records `sent` only after receiving AE 00 and
+observing a quiet final window. `sent` records device transmission evidence.
+Observe paper separately to establish physical output.
+
+The stream follows Thermal Lab’s verified PD01 sender, which reproduces the
+pinned [rbaron catprinter encoder](https://github.com/rbaron/catprinter/blob/20fe5b7a9f8ee4e42874a06a09f9fc3e8dc1969f/catprinter/cmds.py). See the [MIT notice](third-party/rbaron-LICENSE.txt).
+The trust root is from the [Let's Encrypt certificate hierarchy](https://letsencrypt.org/certificates/).
