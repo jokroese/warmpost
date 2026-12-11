@@ -1,9 +1,9 @@
 # ESP32-S3 receiver experiment
 
 This receiver polls one provisioned Warmpost relay and transmits accepted
-384-dot raster v1 deliveries to one configured PD01 over BLE. It uses
-`no_std` Rust, esp-hal, esp-radio, Embassy, Trouble and the portable Mbed TLS
-library. The ESP-IDF application descriptor and bootloader use Espressif's
+384-dot raster v1 deliveries to one configured PD01 over BLE. Use one receiver
+per printer. The firmware uses `no_std` Rust, esp-hal, esp-radio, Embassy,
+Trouble and the portable Mbed TLS library. The ESP-IDF application descriptor and bootloader use Espressif's
 flash image format. The application runs without the ESP-IDF runtime.
 
 ## Build and inspect
@@ -37,6 +37,11 @@ Use the dedicated USB serial port for the S3. Replace `PORT` with the current
 device path. Back up a board before its first install; its flash can contain
 credentials from earlier experiments. The backup directory is ignored by Git.
 
+> [!WARNING]
+> The partition-table write and journal erase below are for the first install
+> after backup. The erase clears credentials and delivery evidence from
+> `wp_store`.
+
 ```sh
 espflash board-info --port PORT
 mkdir -m 700 -p target/private
@@ -55,12 +60,9 @@ espflash erase-region --chip esp32s3 --port PORT --before no-reset \
 python3 provision.py PORT --scan
 ```
 
-Run the partition-table write and journal erase **only on the first install**
-after backing up the board. On this SuperMini, `espflash flash` updated the app
-but left the previous partition table in place; the explicit write fixed that.
-Never erase `wp_store` during an upgrade: it contains credentials and delivery
-attempt evidence. Routine upgrades flash only the app and keep the same
-partition table. Use a watchdog reset after flashing so the S3 resamples its
+On this SuperMini, the first install needed an explicit partition-table write
+after `espflash flash`. For routine upgrades, flash only the app and preserve
+the partition table and `wp_store`. Use a watchdog reset after flashing so the S3 resamples its
 boot strap pins. A core-only USB serial reset can leave it in download mode.
 If a manual BOOT/RST recovery was needed, release BOOT before unplugging and
 reconnecting USB to start the app.
@@ -72,9 +74,15 @@ with the printer switched off and on, and record the printed address and
 clients and leave loaded continuous paper in place. The receiver never
 selects the printer by name or signal strength.
 
-Create the ignored `provisioning.json` file with the following fields. The
-provisioning script derives the initial TLS date lower bound from the host's
-clock. A firmware build does not contain credentials.
+Sign in to the relay with the shared web password. Open **Printers**, enter
+a name for the PD01 and select **Add printer**. Copy the one-time device
+token for the receiver assigned to that printer.
+
+Create an ignored `provisioning.json` file with the following fields and
+paste the device token into `token`. The provisioning script derives the
+initial TLS date lower bound from the host's clock. A firmware build does not
+contain credentials. For multiple receivers, keep each JSON in a separate
+private directory under `target/private/` and use its path with `--config`.
 
 ```json
 {
@@ -98,6 +106,27 @@ configured board accepts USB setup commands during the first five seconds
 after boot. The script never echoes the credential line. The flash stores
 Wi-Fi and device credentials in plaintext, so treat a provisioned board as
 holding those credentials.
+
+In **Printers**, check **Last receiver contact** for the matching printer.
+Send a test post to that printer and check the paper against the preview.
+
+## Rotate a device token
+
+Wait for any active print job to finish if the receiver is still reachable.
+
+> [!WARNING]
+> Token rotation invalidates the current token immediately. The receiver needs
+> the replacement token to resume polling and report delivery outcomes.
+
+1. Open **Printers** and select **Rotate token** for the printer.
+2. Copy the replacement token from the one-time notice into the `token`
+   field of that receiver’s existing provisioning JSON.
+3. Connect the same receiver over USB and run
+   `python3 provision.py PORT --config provisioning.json`. Press RESET if
+   the script is waiting for the receiver. USB provisioning writes the
+   configuration without erasing the delivery journal.
+4. Check **Last receiver contact** in **Printers** and send a test post to the
+   printer.
 
 ## Delivery behaviour
 
