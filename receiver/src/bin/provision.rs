@@ -180,7 +180,8 @@ fn setup(path: &Path, config: Option<&[u8]>) -> io::Result<()> {
                     if line.last() == Some(&b'\r') {
                         line.pop();
                     }
-                    if line.starts_with(b"SCAN:") && config.is_none() {
+                    if (line.starts_with(b"SCAN:") || line.starts_with(b"BLE ")) && config.is_none()
+                    {
                         println!("{}", String::from_utf8_lossy(&line));
                     } else if line.starts_with(b"BOOT:") || line.starts_with(b"SETUP:") {
                         println!("{}", String::from_utf8_lossy(&line));
