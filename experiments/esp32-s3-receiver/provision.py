@@ -17,6 +17,13 @@ def write_all(port: int, data: bytes) -> None:
         data = data[os.write(port, data) :]
 
 
+def write_config(port: int, data: bytes) -> None:
+    # Native USB Serial/JTAG has a small receive buffer; pace the JSON line.
+    for offset in range(0, len(data), 16):
+        write_all(port, data[offset : offset + 16])
+        time.sleep(0.02)
+
+
 def open_port(path: Path) -> tuple[int, list]:
     port = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
@@ -31,7 +38,7 @@ def open_port(path: Path) -> tuple[int, list]:
 def close_port(port: int, original: list) -> None:
     try:
         termios.tcsetattr(port, termios.TCSANOW, original)
-    except OSError:
+    except (OSError, termios.error):
         pass  # A hardware reset disconnects native USB before we can restore it.
     os.close(port)
 
@@ -79,7 +86,7 @@ def setup(path: Path, config: bytes | None) -> None:
                         write_all(port, command)
                         command_sent = True
                     elif message.startswith(b"PROVISION: send ") and config is not None:
-                        write_all(port, config + b"\n")
+                        write_config(port, config + b"\n")
                     elif message == b"PROVISION: saved" or message.startswith(b"SCAN: complete"):
                         return
                     elif message.startswith(b"PROVISION: invalid"):

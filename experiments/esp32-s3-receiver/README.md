@@ -44,6 +44,7 @@ espflash read-flash --chip esp32s3 --port PORT 0x0 0x400000 \
   target/private/supermini-before-warmpost.bin
 espflash flash --chip esp32s3 --port PORT --flash-size 4mb \
   --partition-table partitions.csv --target-app-partition factory \
+  --before usb-reset --after watchdog-reset \
   target/xtensa-esp32s3-none-elf/release/warmpost-receiver
 espflash partition-table --to-binary partitions.csv \
   --output target/partitions.bin
@@ -59,8 +60,10 @@ after backing up the board. On this SuperMini, `espflash flash` updated the app
 but left the previous partition table in place; the explicit write fixed that.
 Never erase `wp_store` during an upgrade: it contains credentials and delivery
 attempt evidence. Routine upgrades flash only the app and keep the same
-partition table. A USB reset may leave the S3 in download mode; unplugging and
-reconnecting USB without pressing BOOT starts the app.
+partition table. Use a watchdog reset after flashing so the S3 resamples its
+boot strap pins. A core-only USB serial reset can leave it in download mode.
+If a manual BOOT/RST recovery was needed, release BOOT before unplugging and
+reconnecting USB to start the app.
 
 In scan mode the receiver inspects advertisements for 12 seconds. It has no
 Wi-Fi or BLE connection in this mode. Identify the PD01 by comparing scans
