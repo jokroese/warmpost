@@ -10,7 +10,12 @@ use warmpost_receiver::delivery::{Key, MAX_ROWS, ROW_BYTES, State};
 use mbedtls_rs::io::Write as _;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CA: &CStr = match CStr::from_bytes_with_nul(
-    concat!(include_str!("../isrg-root-x1.pem"), "\0").as_bytes(),
+    concat!(
+        include_str!("../isrg-root-x1.pem"),
+        include_str!("../gts-root-r4.pem"),
+        "\0"
+    )
+    .as_bytes(),
 ) {
     Ok(ca) => ca,
     Err(_) => panic!("invalid CA file"),
@@ -55,7 +60,7 @@ impl<'a> Relay<'a> {
             host,
             host_name,
             token,
-            ca: Certificate::new(X509::PEM(CA)).expect("parse ISRG Root X1"),
+            ca: Certificate::new(X509::PEM(CA)).expect("parse TLS trust roots"),
         }
     }
 

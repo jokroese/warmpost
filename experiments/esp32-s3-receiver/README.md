@@ -101,7 +101,7 @@ holding those credentials.
 The receiver gets DHCP and makes a bounded SNTP request for its initial TLS
 clock. It checks the reply source, nonce and provisioning date floor. SNTP is
 unauthenticated. Mbed TLS verifies the provisioned DNS hostname, certificate
-validity period and a trust chain to the bundled ISRG Root X1 before sending
+validity period and a trust chain to the bundled ISRG Root X1 or GTS Root R4 before sending
 any token. A successful claim contributes authenticated server time, which
 can advance the TLS clock. The receiver checks delivery expiry against the
 server time from the claim and its own monotonic clock, including immediately
@@ -130,4 +130,4 @@ Observe paper separately to establish physical output.
 
 The stream follows Thermal Lab’s verified PD01 sender, which reproduces the
 pinned [rbaron catprinter encoder](https://github.com/rbaron/catprinter/blob/20fe5b7a9f8ee4e42874a06a09f9fc3e8dc1969f/catprinter/cmds.py). See the [MIT notice](third-party/rbaron-LICENSE.txt).
-The trust root is from the [Let's Encrypt certificate hierarchy](https://letsencrypt.org/certificates/).
+The trust roots are from the [Let's Encrypt certificate hierarchy](https://letsencrypt.org/certificates/) and the [Google Trust Services repository](https://pki.goog/repository/). GTS Root R4 supports the Cloudflare certificate currently served for `warmpost.jobi.is`.
