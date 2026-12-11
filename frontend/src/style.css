@@ -28,6 +28,7 @@ label {
   margin: 16px 0 4px;
 }
 input:not([type="file"]),
+select,
 textarea {
   box-sizing: border-box;
   width: 100%;
@@ -76,4 +77,20 @@ header button {
 }
 #jobs-title {
   margin-top: 2rem;
+}
+.printers {
+  margin-top: 2rem;
+}
+.printers summary {
+  cursor: pointer;
+  font-weight: bold;
+}
+.printer-contact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.5rem;
+  margin: 4px 0;
+}
+.printer-contact dd {
+  margin: 0;
 }
