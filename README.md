@@ -13,7 +13,12 @@ mise install
 mise run setup
 ```
 
-Set the values described in [.env.example](.env.example) in your shell or a private environment file. Generate an Argon2id password hash with `cargo run --locked --manifest-path backend/Cargo.toml -- hash-password`; it reads the password from standard input. For example, `python3 -c 'from getpass import getpass; print(getpass())' | cargo run --locked --manifest-path backend/Cargo.toml -- hash-password` prompts without placing the password in the command line. Generate the session secret with `openssl rand -hex 32`.
+Set the values described in [.env.example](.env.example) in your shell or a private environment file. Generate an Argon2id password hash with `cargo run --locked --manifest-path backend/Cargo.toml -- hash-password`; it reads the password from standard input. The following command prompts without displaying the password or placing it in the command line. Generate the session secret with `openssl rand -hex 32`.
+
+```sh
+bash -c 'read -r -s -p "Shared password: " password; printf "\n" >&2; printf "%s" "$password"' \
+  | cargo run --quiet --locked --manifest-path backend/Cargo.toml -- hash-password
+```
 
 ```sh
 export WARMPOST_ORIGIN=http://127.0.0.1:8000
@@ -22,7 +27,7 @@ export WARMPOST_SESSION_SECRET='64 hexadecimal characters'
 mise run serve
 ```
 
-Open <http://127.0.0.1:8000>. The server stores the inbox in `.data/hosted.sqlite3` by default. `mise run frontend-dev` starts Vite for interface development and proxies API calls to the Rust server. Its source and local queue are separate from the earlier Python prototype in `backend/warmpost/`.
+Open <http://127.0.0.1:8000>. The server stores the inbox in `.data/hosted.sqlite3` by default. `mise run frontend-dev` starts Vite for interface development and proxies API calls to the Rust server.
 
 Before upgrading a local single-printer installation, stop the server and back up its data directory. Keep the existing `WARMPOST_DEVICE_TOKEN` for the first start of the new release. [Migration and rollback](docs/coolify.md#upgrade-an-existing-single-printer-installation)
 
@@ -38,7 +43,7 @@ An enabled printer can accept posts while its receiver is offline. The last rece
 
 ## Deployment
 
-Deploy the single-container app through Coolify. Mount `/var/lib/warmpost` persistently, configure an HTTPS domain and supply runtime secrets. The Python printer worker remains a local reference. [Coolify deployment and migration](docs/coolify.md)
+Deploy the single-container app through [Coolify](docs/coolify.md). Mount `/var/lib/warmpost` persistently, configure an HTTPS domain and supply runtime secrets.
 
 ## Check
 
@@ -46,4 +51,4 @@ Deploy the single-container app through Coolify. Mount `/var/lib/warmpost` persi
 mise run check
 ```
 
-This command runs the Rust server tests and the frontend checks. **Sent to printer** records a completed Bluetooth transfer. Check the paper to confirm physical printing. The older Python prototype remains available for renderer comparison through `mise run legacy-check`.
+This runs the Rust server and receiver tests, the provisioning tool's simulated USB checks, and the frontend checks. **Sent to printer** records a completed Bluetooth transfer. Check the paper to confirm physical printing.

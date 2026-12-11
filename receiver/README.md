@@ -57,7 +57,7 @@ espflash write-bin --chip esp32s3 --port PORT --before usb-reset \
   --after no-reset 0x8000 target/partitions.bin
 espflash erase-region --chip esp32s3 --port PORT --before no-reset \
   --after watchdog-reset 0x3e0000 0x4000
-python3 provision.py PORT --scan
+cargo +stable run --locked --features host-cli --bin warmpost-provision -- PORT --scan
 ```
 
 On this SuperMini, the first install needed an explicit partition-table write
@@ -79,7 +79,7 @@ a name for the PD01 and select **Add printer**. Copy the one-time device
 token for the receiver assigned to that printer.
 
 Create an ignored `provisioning.json` file with the following fields and
-paste the device token into `token`. The provisioning script derives the
+paste the device token into `token`. The provisioning tool derives the
 initial TLS date lower bound from the host's clock. A firmware build does not
 contain credentials. For multiple receivers, keep each JSON in a separate
 private directory under `target/private/` and use its path with `--config`.
@@ -97,13 +97,13 @@ private directory under `target/private/` and use its path with `--config`.
 
 ```sh
 chmod 600 provisioning.json
-python3 provision.py PORT --config provisioning.json
+cargo +stable run --locked --features host-cli --bin warmpost-provision -- PORT --config provisioning.json
 espflash monitor --port PORT
 ```
 
-If the board has already booted, press RESET while `provision.py` waits. A
+If the board has already booted, press RESET while the provisioning tool waits. A
 configured board accepts USB setup commands during the first five seconds
-after boot. The script never echoes the credential line. The flash stores
+after boot. The tool never echoes the credential line. The flash stores
 Wi-Fi and device credentials in plaintext, so treat a provisioned board as
 holding those credentials.
 
@@ -122,7 +122,7 @@ Wait for any active print job to finish if the receiver is still reachable.
 2. Copy the replacement token from the one-time notice into the `token`
    field of that receiver’s existing provisioning JSON.
 3. Connect the same receiver over USB and run
-   `python3 provision.py PORT --config provisioning.json`. Press RESET if
+   `cargo +stable run --locked --features host-cli --bin warmpost-provision -- PORT --config provisioning.json`. Press RESET if
    the script is waiting for the receiver. USB provisioning writes the
    configuration without erasing the delivery journal.
 4. Check **Last receiver contact** in **Printers** and send a test post to the

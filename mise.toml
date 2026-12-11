@@ -1,6 +1,7 @@
 [tools]
 node = "24.21.0"
 pnpm = "10.34.6"
+"cargo:wasm-pack" = "0.13.1"
 
 [tasks]
 setup = [
@@ -16,16 +17,13 @@ frontend-dev = "pnpm --dir frontend run dev"
 check = [
   "cargo fmt --check --manifest-path backend/Cargo.toml",
   "cargo test --locked --manifest-path backend/Cargo.toml",
+  "cargo fmt --check --manifest-path receiver/Cargo.toml",
+  "cargo test --locked --manifest-path receiver/Cargo.toml --lib",
+  "cargo test --locked --manifest-path receiver/Cargo.toml --features host-cli --bin warmpost-provision",
   "wasm-pack build backend/renderer --release --target web --out-dir pkg",
   "mkdir -p frontend/src/generated",
   "cp -R backend/renderer/pkg/. frontend/src/generated/",
   "pnpm --dir frontend run check",
   "pnpm --dir frontend run typecheck",
   "pnpm --dir frontend run build",
-]
-legacy-check = [
-  "uv run --locked ruff check backend",
-  "uv run --locked ruff format --check backend",
-  "uv run --locked pyright backend",
-  "uv run --locked pytest",
 ]

@@ -47,7 +47,7 @@ Interpolation to **Literal**, Build time to **Not available during build**,
 and Runtime to **Available in the container**.
 
 ```sh
-python3 -c 'from getpass import getpass; print(getpass("Shared password: "))' \
+bash -c 'read -r -s -p "Shared password: " password; printf "\n" >&2; printf "%s" "$password"' \
   | cargo run --quiet --locked --manifest-path backend/Cargo.toml -- hash-password
 ```
 
