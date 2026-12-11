@@ -10,7 +10,13 @@ path = "src/main.rs"
 required-features = ["device"]
 test = false
 
+[[bin]]
+name = "warmpost-provision"
+path = "src/bin/provision.rs"
+required-features = ["host-cli"]
+
 [features]
+host-cli = ["dep:libc", "dep:serde_json"]
 device = [
     "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",
     "dep:embassy-time", "dep:embedded-io-async", "dep:embedded-storage",
@@ -23,6 +29,8 @@ device = [
 
 [dependencies]
 sha2 = { version = "0.10.9", default-features = false }
+libc = { version = "0.2", optional = true }
+serde_json = { version = "1", optional = true }
 embassy-executor = { version = "0.10", optional = true }
 embassy-futures = { version = "0.1", optional = true }
 embassy-net = { version = "0.9", features = ["dhcpv4", "medium-ethernet", "tcp", "udp", "dns"], optional = true }
