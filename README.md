@@ -1,8 +1,8 @@
 # Warmpost
 
-If fax met social media. Send text and images to a thermal printer from anywhere.
+Send text and images to a thermal printer from anywhere.
 
-The experiment has a Svelte composer, a Rust web server with a SQLite inbox and renderer, and Rust firmware for an ESP32-S3 SuperMini. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
+Warmpost has a Svelte composer, a Rust web server with a SQLite inbox and renderer, and Rust firmware for an ESP32-S3 SuperMini. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
 
 ## Run the web app locally
 
@@ -27,7 +27,7 @@ Open <http://127.0.0.1:8000>. The server stores the inbox in `.data/` by default
 
 ## Receiver and deployment
 
-See the receiver instructions in [experiments](experiments/) for building, flashing and private provisioning. The ESP32-S3 SuperMini target has 4 MB flash. USB power is external, and the PD01 must be switched on manually.
+See the [receiver instructions](receiver/README.md) for building, flashing and private provisioning. The ESP32-S3 SuperMini target has 4 MB flash. USB power is external, and the PD01 must be switched on manually.
 
 Deploy the single-container app through [Coolify](docs/coolify.md). Mount `/var/lib/warmpost` persistently, configure an HTTPS domain and supply the secrets as runtime variables. The Python printer worker is a retained local reference and is not used by the hosted service.
 
