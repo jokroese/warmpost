@@ -36,6 +36,14 @@ pub struct Raster {
 }
 
 impl Raster {
+    pub fn from_packed(height: u32, bytes: Vec<u8>) -> Result<Self, &'static str> {
+        if height == 0 || height > MAX_ROWS || bytes.len() != (WIDTH / 8 * height) as usize {
+            return Err("The preview raster is invalid.");
+        }
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        Ok(Self { height, bytes, sha256 })
+    }
+
     pub fn preview(&self) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(
             self.height > 0
@@ -129,12 +137,35 @@ pub fn render(post: Post) -> Result<Raster, &'static str> {
     }
 
     let bytes = dither(&canvas);
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    Ok(Raster {
-        height,
-        bytes,
-        sha256,
-    })
+    Raster::from_packed(height, bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::{Post, Raster, render};
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    pub struct BrowserRaster(Raster);
+
+    #[wasm_bindgen]
+    impl BrowserRaster {
+        #[wasm_bindgen(getter)]
+        pub fn height(&self) -> u32 { self.0.height }
+
+        pub fn packed(&self) -> Vec<u8> { self.0.bytes.clone() }
+
+        pub fn preview_png(&self) -> Result<Vec<u8>, JsValue> {
+            self.0.preview().map_err(|error| JsValue::from_str(&error.to_string()))
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn render_post(text: String, name: String, image: Option<String>) -> Result<BrowserRaster, JsValue> {
+        render(Post { text, name, image })
+            .map(BrowserRaster)
+            .map_err(JsValue::from_str)
+    }
 }
 
 /// Shared positioning for wrapping and drawing, including kerning and glyph overhang.

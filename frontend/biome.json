@@ -1,7 +1,13 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
   "files": {
-    "includes": ["**", "!**/*.svelte", "!dist", "!node_modules"]
+    "includes": [
+      "**",
+      "!**/*.svelte",
+      "!dist",
+      "!node_modules",
+      "!src/generated"
+    ]
   },
   "formatter": {
     "indentStyle": "space",

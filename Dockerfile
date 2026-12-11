@@ -1,16 +1,20 @@
+# The slim Rust image includes GCC and libc headers for bundled SQLite.
+FROM rust:1.98.1-slim-bookworm AS backend
+WORKDIR /build/backend
+COPY backend/ ./
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-pack --version 0.13.1 --locked \
+    && wasm-pack build renderer --release --target web --out-dir pkg
+RUN cargo build --locked --release --bin warmpost-server
+
 FROM node:24.21.0-bookworm-slim AS frontend
 WORKDIR /build/frontend
 RUN npm install --global pnpm@10.34.6
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
+COPY --from=backend /build/backend/renderer/pkg/ ./src/generated/
 RUN pnpm run build
-
-# The slim Rust image includes GCC and libc headers for bundled SQLite.
-FROM rust:1.98.1-slim-bookworm AS backend
-WORKDIR /build/backend
-COPY backend/ ./
-RUN cargo build --locked --release --bin warmpost-server
 
 FROM debian:bookworm-slim
 RUN apt-get update \

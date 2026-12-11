@@ -74,7 +74,7 @@ async fn request(
 }
 
 async fn body(response: Response) -> Vec<u8> {
-    to_bytes(response.into_body(), 2 * MAX_POST_BODY)
+    to_bytes(response.into_body(), 2 * MAX_RASTER_BODY)
         .await
         .unwrap()
         .to_vec()
@@ -82,6 +82,15 @@ async fn body(response: Response) -> Vec<u8> {
 
 async fn response_json(response: Response) -> Value {
     serde_json::from_slice(&body(response).await).unwrap()
+}
+
+fn preview_upload(post: render::Post) -> Value {
+    let raster = render::render(post).unwrap();
+    json!({
+        "version": render::VERSION,
+        "height": raster.height,
+        "raster": STANDARD.encode(raster.bytes),
+    })
 }
 
 async fn sign_in(app: &Router) -> (String, String) {
@@ -206,9 +215,10 @@ async fn renders_submits_reopens_and_replays_with_identical_pixels() {
         &app,
         "POST",
         "/api/previews",
-        Some(json!({
-            "text": "Première visite\n\nQué alegría.",
-            "name": "Jo"
+        Some(preview_upload(render::Post {
+            text: "Première visite\n\nQué alegría.".into(),
+            name: "Jo".into(),
+            image: None,
         })),
         &browser,
     )
@@ -296,6 +306,31 @@ async fn renders_submits_reopens_and_replays_with_identical_pixels() {
             .status(),
         StatusCode::NO_CONTENT
     );
+}
+
+#[tokio::test]
+async fn rejects_invalid_packed_previews() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    let (cookie, csrf) = sign_in(&app).await;
+    let browser = [
+        ("cookie", cookie.as_str()),
+        ("x-csrf-token", csrf.as_str()),
+        ("origin", ORIGIN),
+    ];
+    for upload in [
+        json!({"version": 2, "height": 1, "raster": STANDARD.encode([0; 48])}),
+        json!({"version": 1, "height": 0, "raster": ""}),
+        json!({"version": 1, "height": 1, "raster": STANDARD.encode([0; 47])}),
+        json!({"version": 1, "height": 1, "raster": "invalid!"}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", "/api/previews", Some(upload), &browser)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 }
 
 fn text_raster() -> render::Raster {

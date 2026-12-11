@@ -5,6 +5,9 @@ pnpm = "10.34.6"
 [tasks]
 setup = [
   "pnpm --dir frontend install --frozen-lockfile",
+  "wasm-pack build backend/renderer --release --target web --out-dir pkg",
+  "mkdir -p frontend/src/generated",
+  "cp -R backend/renderer/pkg/. frontend/src/generated/",
   "pnpm --dir frontend run build",
   "cargo build --locked --manifest-path backend/Cargo.toml",
 ]
@@ -13,6 +16,9 @@ frontend-dev = "pnpm --dir frontend run dev"
 check = [
   "cargo fmt --check --manifest-path backend/Cargo.toml",
   "cargo test --locked --manifest-path backend/Cargo.toml",
+  "wasm-pack build backend/renderer --release --target web --out-dir pkg",
+  "mkdir -p frontend/src/generated",
+  "cp -R backend/renderer/pkg/. frontend/src/generated/",
   "pnpm --dir frontend run check",
   "pnpm --dir frontend run typecheck",
   "pnpm --dir frontend run build",

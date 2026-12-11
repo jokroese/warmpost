@@ -4,15 +4,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 
+[workspace]
+members = ["renderer"]
+
 [dependencies]
-ab_glyph = "=0.2.33"
 anyhow = "=1.0.102"
 argon2 = "=0.5.3"
 axum = "=0.8.9"
 base64 = "=0.22.1"
 hex = "=0.4.3"
 hmac = "=0.12.1"
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 rand = "=0.8.6"
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde = { version = "=1.0.228", features = ["derive"] }
@@ -21,8 +22,9 @@ sha2 = "=0.10.9"
 subtle = "=2.6.1"
 tokio = { version = "=1.53.3", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "=0.6.11", features = ["fs"] }
-unicode-normalization = "=0.1.25"
 uuid = { version = "=1.23.4", features = ["v4"] }
+warmpost-renderer = { path = "renderer" }
 
 [dev-dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 tower = { version = "=0.5.3", features = ["util"] }

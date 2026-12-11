@@ -1,5 +1,4 @@
 mod auth;
-mod render;
 mod store;
 
 use std::{
@@ -20,6 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
@@ -27,9 +27,10 @@ use uuid::Uuid;
 
 use auth::{Auth, RateLimit, SESSION_SECONDS, Session};
 use store::{ReportState, Store};
+use warmpost_renderer as render;
 
 type Result<T> = std::result::Result<T, ApiError>;
-const MAX_POST_BODY: usize = 7 * 1024 * 1024;
+const MAX_RASTER_BODY: usize = 110 * 1024;
 const SMALL_BODY: usize = 8192;
 
 #[derive(Debug)]
@@ -149,6 +150,14 @@ struct PreviewId {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewUpload {
+    version: u8,
+    height: u32,
+    raster: String,
+}
+
 fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
     Router::new()
         .route("/healthz", get(ready))
@@ -170,15 +179,24 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
 }
 
 async fn response_headers(request: Request, next: Next) -> Response {
+    let static_asset = request.uri().path().starts_with("/assets/");
     let mut response = next.run(request).await;
+    let cache_asset = static_asset && response.status().is_success();
     let headers = response.headers_mut();
     for (name, value) in [
-        ("cache-control", "no-store"),
+        (
+            "cache-control",
+            if cache_asset {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            },
+        ),
         ("referrer-policy", "no-referrer"),
         ("x-content-type-options", "nosniff"),
         (
             "content-security-policy",
-            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         ),
     ] {
         headers.insert(
@@ -308,10 +326,30 @@ async fn create_preview(State(app): State<Arc<App>>, request: Request) -> Result
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::limited("The renderer is busy. Try again shortly."))?;
-    let post = read_json(request, MAX_POST_BODY).await?;
+    let upload: PreviewUpload = read_json(request, MAX_RASTER_BODY).await?;
     blocking(move || {
         let _slot = slot;
-        let raster = render::render(post)
+        if upload.version != render::VERSION {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The preview version is unsupported. Refresh the page.",
+            ));
+        }
+        if upload.raster.len()
+            > render::MAX_ROWS as usize * (render::WIDTH as usize / 8).div_ceil(3) * 4
+        {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The preview raster is too large.",
+            ));
+        }
+        let bytes = STANDARD.decode(&upload.raster).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The preview raster is invalid.",
+            )
+        })?;
+        let raster = render::Raster::from_packed(upload.height, bytes)
             .map_err(|message| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message))?;
         Ok(Json(PreviewId {
             id: app.store.create_preview(raster, now())?,

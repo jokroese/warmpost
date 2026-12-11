@@ -45,8 +45,10 @@
   let imageName = "";
   let imageInput: HTMLInputElement;
   let previewHeading: HTMLHeadingElement;
+  let rendered: { height: number; packed: Uint8Array } | null = null;
   let previewId = "";
   let previewUrl = "";
+  let renderer: Worker;
   let busy = false;
   let error = "";
   let notice = "";
@@ -172,6 +174,7 @@
   }
 
   function invalidate() {
+    rendered = null;
     previewId = "";
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = "";
@@ -217,28 +220,50 @@
     });
   }
 
+  function renderPreview(): Promise<{ height: number; packed: Uint8Array; png: Uint8Array }> {
+    return new Promise((resolve, reject) => {
+      renderer.onmessage = (event: MessageEvent) => {
+        if (event.data.error) reject(new Error(event.data.error));
+        else resolve(event.data);
+      };
+      renderer.onerror = () => reject(new Error("The preview renderer could not start. Refresh the page."));
+      renderer.postMessage({ text, name, image });
+    });
+  }
+
+  function encodeRaster(bytes: Uint8Array): string {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    }
+    return btoa(binary);
+  }
+
   function preview() {
     return run(async () => {
       const token = csrfToken;
-      const response = await api("/previews", {
-        method: "POST",
-        body: JSON.stringify({ text, name, image }),
-      });
-      const draft: { id: string } = await response.json();
-      const pixels = await api(`/previews/${draft.id}.png`);
-      const raster = await pixels.blob();
+      const raster = await renderPreview();
       if (token !== csrfToken) return;
       if (previewUrl) URL.revokeObjectURL(previewUrl);
-      previewUrl = URL.createObjectURL(raster);
-      previewId = draft.id;
+      previewUrl = URL.createObjectURL(new Blob([raster.png as BlobPart], { type: "image/png" }));
+      rendered = { height: raster.height, packed: raster.packed };
       await tick();
       previewHeading?.focus();
     });
   }
 
   function send() {
-    if (!previewId) return;
+    const raster = rendered;
+    if (!raster) return;
     return run(async () => {
+      if (!previewId) {
+        const response = await api("/previews", {
+          method: "POST",
+          body: JSON.stringify({ version: 1, height: raster.height, raster: encodeRaster(raster.packed) }),
+        });
+        const draft: { id: string } = await response.json();
+        previewId = draft.id;
+      }
       await api("/jobs", { method: "POST", body: JSON.stringify({ preview_id: previewId }) });
       text = "";
       removeImage();
@@ -256,12 +281,14 @@
   }
 
   onMount(() => {
+    renderer = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
     void connect();
     const timer = setInterval(() => {
       if (screen === "signed-in" && !busy && !jobsRefreshing) void refreshJobs();
     }, 3000);
     return () => {
       clearInterval(timer);
+      renderer.terminate();
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   });

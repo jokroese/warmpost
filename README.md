@@ -2,11 +2,11 @@
 
 Send text and images to a thermal printer from anywhere.
 
-Warmpost has a Svelte composer, a Rust web server with a SQLite inbox and renderer, and Rust firmware for an ESP32-S3 SuperMini. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
+Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web Worker, a Rust web server with a SQLite inbox, and Rust firmware for an ESP32-S3 SuperMini. The browser renders previews locally and uploads only the packed monochrome raster when a post is queued. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
 
 ## Run the web app locally
 
-Install [mise](https://mise.jdx.dev/), Rust 1.98.1 and Node 24. Then run from the repository root:
+Install [mise](https://mise.jdx.dev/), Rust 1.98.1, Node 24, the `wasm32-unknown-unknown` Rust target and `wasm-pack` 0.13.1. Then run from the repository root:
 
 ```sh
 mise install
