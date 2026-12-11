@@ -14,4 +14,4 @@
 **/node_modules
 **/target
 frontend/dist
-firmware
+receiver
