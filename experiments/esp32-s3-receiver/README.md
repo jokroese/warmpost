@@ -34,16 +34,33 @@ second slot is reserved for future use.
 ## Flash and provision over USB
 
 Use the dedicated USB serial port for the S3. Replace `PORT` with the current
-device path. Retain the partition table across receiver upgrades so the
-delivery journal survives.
+device path. Back up a board before its first install; its flash can contain
+credentials from earlier experiments. The backup directory is ignored by Git.
 
 ```sh
 espflash board-info --port PORT
+mkdir -m 700 -p target/private
+espflash read-flash --chip esp32s3 --port PORT 0x0 0x400000 \
+  target/private/supermini-before-warmpost.bin
 espflash flash --chip esp32s3 --port PORT --flash-size 4mb \
   --partition-table partitions.csv --target-app-partition factory \
   target/xtensa-esp32s3-none-elf/release/warmpost-receiver
+espflash partition-table --to-binary partitions.csv \
+  --output target/partitions.bin
+espflash write-bin --chip esp32s3 --port PORT --before usb-reset \
+  --after no-reset 0x8000 target/partitions.bin
+espflash erase-region --chip esp32s3 --port PORT --before no-reset \
+  --after watchdog-reset 0x3e0000 0x4000
 python3 provision.py PORT --scan
 ```
+
+Run the partition-table write and journal erase **only on the first install**
+after backing up the board. On this SuperMini, `espflash flash` updated the app
+but left the previous partition table in place; the explicit write fixed that.
+Never erase `wp_store` during an upgrade: it contains credentials and delivery
+attempt evidence. Routine upgrades flash only the app and keep the same
+partition table. A USB reset may leave the S3 in download mode; unplugging and
+reconnecting USB without pressing BOOT starts the app.
 
 In scan mode the receiver inspects advertisements for 12 seconds. It has no
 Wi-Fi or BLE connection in this mode. Identify the PD01 by comparing scans
