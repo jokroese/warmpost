@@ -6,7 +6,8 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm run build
 
-FROM rust:1.98.1-bookworm AS backend
+# The slim Rust image includes GCC and libc headers for bundled SQLite.
+FROM rust:1.98.1-slim-bookworm AS backend
 WORKDIR /build/backend
 COPY backend/ ./
 RUN cargo build --locked --release --bin warmpost-server
