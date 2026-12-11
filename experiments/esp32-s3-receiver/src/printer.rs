@@ -214,37 +214,93 @@ fn prep_error(deadline: Instant, message: &'static str) -> Error {
 async fn discover<'a>(
     client: &'a Client<'_>,
 ) -> Result<(Characteristic<[u8]>, NotificationListener<'a, 512>), &'static str> {
-    let services = client.services().await.map_err(|_| "service discovery")?;
+    let services = client.services().await.map_err(|error| {
+        println!("GATT: primary service discovery {error:?}");
+        "service discovery"
+    })?;
     let mut pair = None;
     for service in &services {
-        let tx = client
-            .characteristic_by_uuid::<[u8]>(service, &Uuid::new_short(0xae01))
-            .await;
-        let rx = client
-            .characteristic_by_uuid::<[u8]>(service, &Uuid::new_short(0xae02))
-            .await;
-        match (tx, rx) {
-            (Ok(tx), Ok(rx))
-                if tx.props.any(&[CharacteristicProp::WriteWithoutResponse])
-                    && rx.props.any(&[CharacteristicProp::Notify])
-                    && rx.cccd_handle.is_some() =>
+        let Some(tx_handle) = characteristic_handle(client, service, 0xae01).await? else {
+            continue;
+        };
+        let Some(rx_handle) = characteristic_handle(client, service, 0xae02).await? else {
+            continue;
+        };
+
+        // Trouble 0.6's UUID lookup can copy the next declaration's properties
+        // onto a notifying characteristic. Use the handles from UUID lookup
+        // and the properties and descriptor bounds from the service listing.
+        let characteristics = client
+            .characteristics::<24>(service)
+            .await
+            .map_err(|error| {
+                println!(
+                    "GATT: service {:?} characteristic listing {error:?}",
+                    service.uuid()
+                );
+                "characteristic discovery"
+            })?;
+        let mut tx = None;
+        let mut rx = None;
+        for characteristic in characteristics {
+            if characteristic.handle == tx_handle
+                && characteristic
+                    .props
+                    .any(&[CharacteristicProp::WriteWithoutResponse])
             {
-                if pair.replace((tx, rx)).is_some() {
-                    return Err("multiple PD01 profiles");
-                }
+                tx = Some(characteristic);
+            } else if characteristic.handle == rx_handle
+                && characteristic.props.any(&[CharacteristicProp::Notify])
+                && characteristic.cccd_handle.is_some()
+            {
+                rx = Some(characteristic);
             }
-            (Ok(_), Ok(_))
-            | (Err(BleHostError::BleHost(trouble_host::Error::NotFound)), _)
-            | (_, Err(BleHostError::BleHost(trouble_host::Error::NotFound))) => {}
-            _ => return Err("characteristic discovery"),
+        }
+        if let (Some(tx), Some(rx)) = (tx, rx) {
+            if pair.replace((tx, rx)).is_some() {
+                return Err("multiple PD01 profiles");
+            }
+            println!("GATT: PD01 AE01/AE02 in service {:?}", service.uuid());
         }
     }
     let (tx, rx) = pair.ok_or("AE01/AE02 profile absent")?;
-    let listener = client
-        .subscribe(&rx, false)
-        .await
-        .map_err(|_| "notification subscription")?;
+    let listener = client.subscribe(&rx, false).await.map_err(|error| {
+        println!("GATT: AE02 notification subscription {error:?}");
+        "notification subscription"
+    })?;
     Ok((tx, listener))
+}
+
+async fn characteristic_handle(
+    client: &Client<'_>,
+    service: &ServiceHandle,
+    uuid: u16,
+) -> Result<Option<u16>, &'static str> {
+    match client
+        .characteristic_by_uuid::<[u8]>(service, &Uuid::new_short(uuid))
+        .await
+    {
+        Ok(characteristic) => Ok(Some(characteristic.handle)),
+        Err(BleHostError::BleHost(trouble_host::Error::NotFound)) => Ok(None),
+        Err(BleHostError::BleHost(trouble_host::Error::Att(code)))
+            if code == AttErrorCode::INVALID_HANDLE =>
+        {
+            // Trouble 0.6 can ask for start = service end + 1 when a missing
+            // UUID search reaches a service's final value handle.
+            println!(
+                "GATT: service {:?} UUID {uuid:04x} lookup ended at invalid handle",
+                service.uuid()
+            );
+            Ok(None)
+        }
+        Err(error) => {
+            println!(
+                "GATT: service {:?} UUID {uuid:04x} lookup {error:?}",
+                service.uuid()
+            );
+            Err("characteristic discovery")
+        }
+    }
 }
 
 async fn observe(
