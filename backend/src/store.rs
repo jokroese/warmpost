@@ -112,7 +112,7 @@ impl ReportState {
 }
 
 impl Store {
-    pub fn open(path: PathBuf, legacy_token: &str) -> Result<Self> {
+    pub fn open(path: PathBuf, legacy_token: Option<&str>) -> Result<Self> {
         let store = Self { path };
         let mut connection = store.connect()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -132,15 +132,12 @@ impl Store {
         Ok(store)
     }
 
-    fn migrate_printers(tx: &Transaction<'_>, legacy_token: &str) -> Result<()> {
-        if !(32..=128).contains(&legacy_token.len())
-            || !legacy_token.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return Err(ApiError::new(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "WARMPOST_DEVICE_TOKEN must contain 32 to 128 printable ASCII characters without whitespace.",
-            ));
-        }
+    fn migrate_printers(tx: &Transaction<'_>, legacy_token: Option<&str>) -> Result<()> {
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deliveries')",
+            [],
+            |row| row.get(0),
+        )?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS deliveries (
                 id TEXT PRIMARY KEY,
@@ -184,12 +181,21 @@ impl Store {
                        p.name AS printer_name, d.rowid AS sequence
                 FROM deliveries d JOIN printers p ON p.id=d.printer_id;",
         )?;
-        tx.execute("INSERT INTO printers (id, name, token_digest) VALUES ('default', 'Default printer', ?1)",
-            [Sha256::digest(legacy_token).as_slice()])?;
-        tx.execute(
-            "UPDATE deliveries SET printer_id='default' WHERE state!='draft'",
-            [],
-        )?;
+        if legacy {
+            let token = legacy_token.filter(|value| (32..=128).contains(&value.len())
+                && value.bytes().all(|b| b.is_ascii_graphic())).ok_or_else(|| ApiError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Set WARMPOST_DEVICE_TOKEN to the existing receiver token to upgrade this database.",
+            ))?;
+            tx.execute(
+                "INSERT INTO printers (id, name, token_digest) VALUES ('default', 'Default printer', ?1)",
+                [Sha256::digest(token).as_slice()],
+            )?;
+            tx.execute(
+                "UPDATE deliveries SET printer_id='default' WHERE state!='draft'",
+                [],
+            )?;
+        }
         tx.pragma_update(None, "user_version", 1)?;
         Ok(())
     }

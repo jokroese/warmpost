@@ -35,7 +35,14 @@ impl TestDir {
     }
 
     fn store(&self) -> Store {
-        Store::open(self.0.join("test.sqlite3"), DEVICE_TOKEN).unwrap()
+        Store::open(self.0.join("test.sqlite3"), None).unwrap()
+    }
+
+    fn register_printer(&self) -> String {
+        self.store()
+            .create_printer("Desk", &Sha256::digest(DEVICE_TOKEN).into())
+            .unwrap()
+            .id
     }
 
     fn router(&self) -> Router {
@@ -116,6 +123,7 @@ async fn sign_in(app: &Router) -> (String, String) {
 #[tokio::test]
 async fn checks_credential_separation_csrf_and_logout() {
     let dir = TestDir::new();
+    dir.register_printer();
     let app = dir.router();
     assert_eq!(
         request(&app, "GET", "/healthz", None, &[]).await.status(),
@@ -202,6 +210,7 @@ async fn checks_credential_separation_csrf_and_logout() {
 #[tokio::test]
 async fn renders_submits_reopens_and_replays_with_identical_pixels() {
     let dir = TestDir::new();
+    let printer_id = dir.register_printer();
     let app = dir.router();
     let (cookie, csrf) = sign_in(&app).await;
     let browser = [
@@ -240,7 +249,7 @@ async fn renders_submits_reopens_and_replays_with_identical_pixels() {
     let preview = image::load_from_memory(&body(preview).await)
         .unwrap()
         .into_luma8();
-    let job = json!({"preview_id": id, "printer_id": "default"});
+    let job = json!({"preview_id": id, "printer_id": &printer_id});
     let sent = request(&app, "POST", "/api/jobs", Some(job.clone()), &browser).await;
     assert_eq!(response_json(sent).await["id"], id);
     drop(app);
@@ -341,44 +350,48 @@ fn text_raster() -> render::Raster {
     .unwrap()
 }
 
-fn queue(store: &Store, at: i64) -> String {
+fn queue(store: &Store, printer_id: &str, at: i64) -> String {
     let id = store.create_preview(text_raster(), at).unwrap();
-    assert!(store.submit(&id, "default", at).unwrap().can_cancel);
+    assert!(store.submit(&id, printer_id, at).unwrap().can_cancel);
     id
 }
 
 #[test]
 fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
     let dir = TestDir::new();
+    let printer_id = dir.register_printer();
     let store = dir.store();
     let at = 100;
-    let first = queue(&store, at);
-    let second = queue(&store, at + 1);
-    let claimed = store.claim("default", at + 2).unwrap().unwrap();
+    let first = queue(&store, &printer_id, at);
+    let second = queue(&store, &printer_id, at + 1);
+    let claimed = store.claim(&printer_id, at + 2).unwrap().unwrap();
     assert_eq!(claimed.id, first);
     assert_eq!(claimed.state, "queued");
     let digest = claimed.raster.sha256;
     store
-        .report("default", &first, &digest, ReportState::Received, at + 3)
+        .report(&printer_id, &first, &digest, ReportState::Received, at + 3)
         .unwrap();
     assert_eq!(
-        store.claim("default", at + 3).unwrap().unwrap().state,
+        store.claim(&printer_id, at + 3).unwrap().unwrap().state,
         "received"
     );
     store
-        .report("default", &first, &digest, ReportState::Uncertain, at + 4)
+        .report(&printer_id, &first, &digest, ReportState::Uncertain, at + 4)
         .unwrap();
-    assert!(store.claim("default", at + 5).unwrap().is_none());
+    assert!(store.claim(&printer_id, at + 5).unwrap().is_none());
     assert!(!store.resolve(&first).unwrap().can_resolve);
-    assert_eq!(store.claim("default", at + 6).unwrap().unwrap().id, second);
+    assert_eq!(
+        store.claim(&printer_id, at + 6).unwrap().unwrap().id,
+        second
+    );
     let expired_at = at + store::DELIVERY_LIFETIME + 1;
     assert_eq!(
-        store.claim("default", expired_at).unwrap().unwrap().id,
+        store.claim(&printer_id, expired_at).unwrap().unwrap().id,
         second
     );
     store
         .report(
-            "default",
+            &printer_id,
             &second,
             &digest,
             ReportState::Received,
@@ -388,7 +401,7 @@ fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
     assert_eq!(
         store
             .report(
-                "default",
+                &printer_id,
                 &second,
                 &digest,
                 ReportState::Attempting,
@@ -400,7 +413,7 @@ fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
     );
     store
         .report(
-            "default",
+            &printer_id,
             &second,
             &digest,
             ReportState::Expired,
@@ -411,31 +424,31 @@ fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
     store.cleanup(later).unwrap();
     assert!(store.raster(&first, later).unwrap().is_none());
     assert_eq!(
-        store.submit(&first, "default", later).unwrap().state,
+        store.submit(&first, &printer_id, later).unwrap().state,
         "uncertain"
     );
     store
-        .report("default", &first, &digest, ReportState::Uncertain, later)
+        .report(&printer_id, &first, &digest, ReportState::Uncertain, later)
         .unwrap();
     store
-        .report("default", &second, &digest, ReportState::Expired, later)
+        .report(&printer_id, &second, &digest, ReportState::Expired, later)
         .unwrap();
-    assert!(store.claim("default", later).unwrap().is_none());
+    assert!(store.claim(&printer_id, later).unwrap().is_none());
 
-    let cancelled = queue(&store, later);
+    let cancelled = queue(&store, &printer_id, later);
     assert!(store.cancel(&cancelled, later).unwrap());
     assert!(store.cancel(&cancelled, later).unwrap());
-    assert!(store.claim("default", later).unwrap().is_none());
-    let unclaimed = queue(&store, later);
+    assert!(store.claim(&printer_id, later).unwrap().is_none());
+    let unclaimed = queue(&store, &printer_id, later);
     assert!(
         store
-            .claim("default", later + store::DELIVERY_LIFETIME)
+            .claim(&printer_id, later + store::DELIVERY_LIFETIME)
             .unwrap()
             .is_none()
     );
     assert_eq!(
         store
-            .submit(&unclaimed, "default", later + store::DELIVERY_LIFETIME)
+            .submit(&unclaimed, &printer_id, later + store::DELIVERY_LIFETIME)
             .unwrap()
             .state,
         "expired"
@@ -445,11 +458,12 @@ fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
 #[test]
 fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
     let dir = TestDir::new();
+    let printer_id = dir.register_printer();
     let store = dir.store();
     for time in 100..108 {
-        let id = queue(&store, time);
+        let id = queue(&store, &printer_id, time);
         let (claim, cancel) = std::thread::scope(|scope| {
-            let claim = scope.spawn(|| store.claim("default", time).unwrap());
+            let claim = scope.spawn(|| store.claim(&printer_id, time).unwrap());
             let cancel = scope.spawn(|| store.cancel(&id, time).unwrap());
             (claim.join().unwrap(), cancel.join().unwrap())
         });
@@ -458,7 +472,7 @@ fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
             assert_eq!(delivery.id, id);
             store
                 .report(
-                    "default",
+                    &printer_id,
                     &id,
                     &delivery.raster.sha256,
                     ReportState::Failed,
@@ -467,6 +481,26 @@ fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn new_install_waits_for_printer_registration() {
+    let dir = TestDir::new();
+    let store = dir.store();
+    assert!(store.printers().unwrap().is_empty());
+    let draft = store.create_preview(text_raster(), 1).unwrap();
+    assert_eq!(
+        store.submit(&draft, "default", 1).unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+    let receiver = dir.register_printer();
+    assert_eq!(
+        store.submit(&draft, &receiver, 2).unwrap().printer_id,
+        receiver
+    );
+    let fresh_with_environment_token =
+        Store::open(dir.0.join("other.sqlite3"), Some(DEVICE_TOKEN)).unwrap();
+    assert!(fresh_with_environment_token.printers().unwrap().is_empty());
 }
 
 #[test]
@@ -493,7 +527,9 @@ fn migrates_existing_deliveries_sessions_and_receiver_once() {
         )
         .unwrap();
     drop(connection);
-    let store = dir.store();
+    assert!(Store::open(path.clone(), None).is_err());
+    assert!(Store::open(path.clone(), Some("short")).is_err());
+    let store = Store::open(path, Some(DEVICE_TOKEN)).unwrap();
     assert!(store.has_session(&[0; 32], 10).unwrap());
     let jobs = store.recent(10).unwrap();
     assert_eq!(jobs.len(), 2);
@@ -535,21 +571,22 @@ fn migrates_existing_deliveries_sessions_and_receiver_once() {
 #[test]
 fn queue_capacity_and_uncertainty_are_per_printer() {
     let dir = TestDir::new();
+    let printer_id = dir.register_printer();
     let store = dir.store();
     let other = store.create_printer("Garden", &[7; 32]).unwrap();
     for at in 1..=20 {
-        queue(&store, at);
+        queue(&store, &printer_id, at);
     }
     let draft = store.create_preview(text_raster(), 21).unwrap();
     assert_eq!(
-        store.submit(&draft, "default", 21).unwrap_err().status,
+        store.submit(&draft, &printer_id, 21).unwrap_err().status,
         StatusCode::TOO_MANY_REQUESTS
     );
     store.submit(&draft, &other.id, 21).unwrap();
-    let active = store.claim("default", 22).unwrap().unwrap();
+    let active = store.claim(&printer_id, 22).unwrap().unwrap();
     store
         .report(
-            "default",
+            &printer_id,
             &active.id,
             &active.raster.sha256,
             ReportState::Received,
@@ -558,20 +595,20 @@ fn queue_capacity_and_uncertainty_are_per_printer() {
         .unwrap();
     store
         .report(
-            "default",
+            &printer_id,
             &active.id,
             &active.raster.sha256,
             ReportState::Uncertain,
             22,
         )
         .unwrap();
-    assert!(store.claim("default", 23).unwrap().is_none());
+    assert!(store.claim(&printer_id, 23).unwrap().is_none());
     let independent = store.claim(&other.id, 23).unwrap().unwrap();
     assert_eq!(independent.id, draft);
     assert_eq!(
         store
             .report(
-                "default",
+                &printer_id,
                 &draft,
                 &independent.raster.sha256,
                 ReportState::Failed,
@@ -582,17 +619,18 @@ fn queue_capacity_and_uncertainty_are_per_printer() {
         StatusCode::NOT_FOUND
     );
     store.resolve(&active.id).unwrap();
-    assert_ne!(store.claim("default", 25).unwrap().unwrap().id, active.id);
+    assert_ne!(store.claim(&printer_id, 25).unwrap().unwrap().id, active.id);
 }
 
 #[test]
 fn competing_sends_bind_a_preview_to_one_printer() {
     let dir = TestDir::new();
+    let printer_id = dir.register_printer();
     let store = dir.store();
     let other = store.create_printer("Hall", &[7; 32]).unwrap();
     let draft = store.create_preview(text_raster(), 1).unwrap();
     let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| store.submit(&draft, "default", 2));
+        let a = scope.spawn(|| store.submit(&draft, &printer_id, 2));
         let b = scope.spawn(|| store.submit(&draft, &other.id, 2));
         (a.join().unwrap(), b.join().unwrap())
     });
@@ -608,6 +646,7 @@ fn competing_sends_bind_a_preview_to_one_printer() {
 #[tokio::test]
 async fn manages_receiver_tokens_and_finishes_disabled_printer_claims() {
     let dir = TestDir::new();
+    dir.register_printer();
     let app = dir.router();
     let (cookie, csrf) = sign_in(&app).await;
     let browser = [
