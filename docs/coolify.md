@@ -6,11 +6,11 @@ Run one Git-backed **Application** with the **Dockerfile** build strategy. The R
 
 | Coolify setting | Value |
 | --- | --- |
-| Repository and branch | `jokroese/warmpost`, branch `rust-remote-delivery` for the pilot |
+| Repository and branch | `jokroese/warmpost`, branch `main` |
 | Base Directory | `/` |
 | Dockerfile Location | `/Dockerfile` |
 | Ports Exposes | `8000` |
-| Domains | Your public HTTPS URL, for example `https://warmpost.example.com` |
+| Domains | `https://warmpost.jobi.is` |
 | Port Mappings | Leave empty |
 | Persistent Storage | Volume Mount named `warmpost-data` with destination `/var/lib/warmpost` |
 | Healthcheck | Use the image probe, which requests `http://127.0.0.1:8000/healthz` from inside the container |
@@ -27,20 +27,34 @@ Set these variables in the application’s Environment Variables settings. Enabl
 
 | Variable | Value |
 | --- | --- |
-| `WARMPOST_ORIGIN` | The exact public browser origin, such as `https://warmpost.example.com`, without a trailing slash |
+| `WARMPOST_ORIGIN` | `https://warmpost.jobi.is` (no trailing slash) |
 | `WARMPOST_PASSWORD_HASH` | Argon2id hash of the shared sign-in password. Set Interpolation to **Literal** to preserve the dollar signs. |
 | `WARMPOST_SESSION_SECRET` | 32 random bytes encoded as 64 hexadecimal characters |
 | `WARMPOST_DEVICE_TOKEN` | An independent random secret of 32 to 128 printable ASCII characters without spaces. Use the same token in the receiver’s configuration. |
 
-Build the image and generate the hash locally. The hidden prompt passes the password to the container on standard input. Paste the hash into Coolify and share the original password with authorised senders.
+This is a Git-backed **Dockerfile Application**. The `SERVICE_URL_*` and
+`SERVICE_PASSWORD_*` magic variables belong to Compose stacks; they do not
+generate credentials for this application. Coolify provides `COOLIFY_URL`, but
+the server requires one exact browser origin, so set `WARMPOST_ORIGIN` to the
+chosen domain explicitly. The Dockerfile already sets its bind address and
+data path. [Coolify application variables](https://coolify.io/docs/applications/configuration/environment-variables) · [Compose generated values](https://coolify.io/docs/applications/builds/docker-compose)
+
+Generate the password hash from the repository root. This prompts for the
+shared password without putting it in the command line, then prints an
+Argon2id PHC string. Copy the entire output, including its `$` separators,
+into `WARMPOST_PASSWORD_HASH` in Coolify's **Normal** variable view. Set
+Interpolation to **Literal**, Build time to **Not available during build**,
+and Runtime to **Available in the container**.
 
 ```sh
-docker build -t warmpost:local .
 python3 -c 'from getpass import getpass; print(getpass("Shared password: "))' \
-  | docker run --rm -i warmpost:local hash-password
+  | cargo run --quiet --locked --manifest-path backend/Cargo.toml -- hash-password
 ```
 
-Run `openssl rand -hex 32` twice to generate separate values for the session secret and the device token.
+Run `openssl rand -hex 32` twice to generate separate values for the session
+secret and the device token. Set them as runtime-only variables; lock the
+secrets in Coolify after saving them. Keep the device token for USB
+provisioning and do not place it in the repository or browser assets.
 
 ## Verify after deployment
 
