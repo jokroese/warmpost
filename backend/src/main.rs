@@ -597,10 +597,8 @@ async fn main() -> anyhow::Result<()> {
         env::var_os("WARMPOST_STATIC").map_or_else(|| "frontend/dist".into(), PathBuf::from);
     let data_dir = env::var_os("WARMPOST_DATA").map_or_else(|| ".data".into(), PathBuf::from);
     std::fs::create_dir_all(&data_dir).context("could not create the inbox data directory")?;
-    let store = Store::open(
-        data_dir.join("hosted.sqlite3"),
-        &required("WARMPOST_DEVICE_TOKEN")?,
-    )?;
+    let legacy_token = env::var("WARMPOST_DEVICE_TOKEN").ok();
+    let store = Store::open(data_dir.join("hosted.sqlite3"), legacy_token.as_deref())?;
     store.cleanup(now())?;
 
     let cleanup_store = store.clone();
