@@ -1,3 +1,11 @@
+button,
+input:not([type="checkbox"]),
+select {
+  min-height: 34px;
+}
+button {
+  cursor: pointer;
+}
 body {
   font-family: system-ui, sans-serif;
   margin: 24px;
@@ -93,4 +101,85 @@ header button {
 }
 .printer-contact dd {
   margin: 0;
+}
+
+h3 {
+  font-size: 1rem;
+  margin-top: 1.5rem;
+}
+.button-link {
+  display: inline-block;
+  padding: 8px 12px;
+  margin-top: 12px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+}
+.invitation {
+  border: 1px solid #aaa;
+  padding: 0 16px 16px;
+  margin: 20px 0;
+}
+.audience {
+  margin-top: 20px;
+}
+.audience legend {
+  font-weight: bold;
+}
+.choice {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 12px 0;
+}
+.choice input[type="checkbox"] {
+  width: auto;
+  flex-shrink: 0;
+}
+.sharing {
+  margin-top: 16px;
+  padding: 0 16px 16px;
+  border: 1px solid #aaa;
+}
+.invite-qr {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 16px;
+}
+.hours-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) repeat(2, minmax(85px, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+.hours-row button {
+  grid-column: 1 / -1;
+  justify-self: start;
+  margin-top: 0;
+}
+.compact-list {
+  padding-left: 20px;
+}
+:focus-visible {
+  outline: 2px solid #164f9d;
+  outline-offset: 3px;
+}
+@media (max-width: 480px) {
+  body {
+    margin: 16px;
+  }
+  .sharing {
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+  .hours-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .hours-row label:first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+button:disabled {
+  cursor: default;
 }
