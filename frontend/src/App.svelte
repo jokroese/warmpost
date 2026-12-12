@@ -553,9 +553,7 @@
     <button type="button" onclick={connect}>Try again</button>
   {:else if screen === "signed-out"}
     <section class="sign-in">
-      <h2>A little post, delivered on paper</h2>
-      <p>Send words and pictures to the people you’re connected to.</p>
-      <a class="button-link" href={loginUrl}>Sign in / Create account</a>
+      <a class="button-link" href={loginUrl}>Sign in to Warmpost</a>
     </section>
   {:else}
     <div class="workspace">
