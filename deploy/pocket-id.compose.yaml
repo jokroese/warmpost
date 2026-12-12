@@ -1,0 +1,36 @@
+# Coolify Service: paste into Docker Compose Empty, then assign its HTTPS domain.
+services:
+  pocket-id:
+    image: ghcr.io/pocket-id/pocket-id:v3.0.0
+    environment:
+      APP_URL: ${POCKET_ID_ORIGIN:?Set the permanent public HTTPS origin}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY:?Generate with openssl rand -base64 32}
+      TRUST_PROXY: 'true'
+      ALLOW_USER_SIGNUPS: open
+      REQUIRE_USER_EMAIL: 'true'
+      EMAIL_VERIFICATION: required
+      EMAILS_VERIFIED: 'false'
+      EMAIL_LOGIN_CODES: enabled
+      EMAIL_LOGIN_CODES_FOR_ADMINS: 'false'
+      SMTP_ENABLED: 'true'
+      SMTP_HOST: ${SMTP_HOST:?Set the SMTP server}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:?Set the sender address}
+      SMTP_USER: ${SMTP_USER:?Set the SMTP username}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:?Set the SMTP password}
+      SMTP_TLS: ${SMTP_TLS:-starttls}
+      SMTP_SKIP_CERT_VERIFY: 'false'
+    expose:
+      - '1411'
+    volumes:
+      - pocket-id-data:/app/data
+      - pocket-id-cache:/app/cache
+    healthcheck:
+      test: ['CMD', '/app/pocket-id', 'healthcheck']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+volumes:
+  pocket-id-data:
+  pocket-id-cache:

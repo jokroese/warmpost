@@ -1,54 +1,58 @@
 # Warmpost
 
-Send text and images to your thermal printers from anywhere.
+Send text and images to connected people's thermal printers from anywhere.
 
-Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web Worker, a Rust web server with a SQLite inbox, and Rust firmware for an ESP32-S3 SuperMini. The browser renders previews locally and uploads only the packed monochrome raster when a post is queued. The receiver fetches queued posts over Wi-Fi and sends the prepared raster to a PD01 printer over Bluetooth. The printer must already be on.
+Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web Worker, an Axum server with SQLite, and Rust firmware for an ESP32-S3 SuperMini. The browser uploads the packed monochrome raster after previewing locally. Each receiver fetches its deliveries over Wi-Fi and sends them to a PD01 over Bluetooth. The printer must already be on.
+
+## Accounts and connections
+
+Anyone can create an account through Pocket ID using a passkey and a verified email address. Email login codes provide recovery. Each printer belongs to one account. Its owner shares single-use invitation links or QR codes: accepting Bob's invitation lets Alice send to Bob's printer. It grants no management rights or reciprocal access.
+
+Select one or several connected printers, or **All connections**, in the preview. Your own printers are also available for explicit selection. The audience is fixed when you send; retrying a submission cannot add recipients or duplicate deliveries. Offline and paused printers can still receive queued posts.
+
+Printing is allowed at any time by default. Owners can pause, set weekly hours in a named time zone, and optionally limit output per sender or in total over a rolling 24 hours. Output limits are unset initially. Waiting deliveries expire after seven days. Generous burst and queue guards protect against aggressive traffic.
+
+Replace hardware by rotating the printer's device token: connections and settings remain. Delete the printer to end that destination; someone else can then register their hardware afresh. Uncertain attempts are held for inspection and never automatically reprinted.
 
 ## Run the web app locally
 
-Install [mise](https://mise.jdx.dev/), Rust 1.98.1, Node 24, the `wasm32-unknown-unknown` Rust target and `wasm-pack` 0.13.1. Then run from the repository root:
+Install [mise](https://mise.jdx.dev/), Rust 1.98.1, Node 24, the `wasm32-unknown-unknown` target and `wasm-pack` 0.13.1. From the repository root:
 
 ```sh
 mise install
 mise run setup
 ```
 
-Set the values described in [.env.example](.env.example) in your shell or a private environment file. Generate an Argon2id password hash with `cargo run --locked --manifest-path backend/Cargo.toml -- hash-password`; it reads the password from standard input. The following command prompts without displaying the password or placing it in the command line. Generate the session secret with `openssl rand -hex 32`.
+Configure a confidential OIDC client in Pocket ID with callback `http://localhost:8000/api/auth/callback`, scopes `openid profile email`, and access for newly registered users. Follow [Pocket ID setup](docs/coolify.md#pocket-id). Set the values in [.env.example](.env.example) in your shell; the server does not load this file automatically. Generate the session secret with `openssl rand -hex 32`.
 
 ```sh
-bash -c 'read -r -s -p "Shared password: " password; printf "\n" >&2; printf "%s" "$password"' \
-  | cargo run --quiet --locked --manifest-path backend/Cargo.toml -- hash-password
-```
-
-```sh
-export WARMPOST_ORIGIN=http://127.0.0.1:8000
-export WARMPOST_PASSWORD_HASH='your Argon2id hash'
-export WARMPOST_SESSION_SECRET='64 hexadecimal characters'
+export WARMPOST_ORIGIN=http://localhost:8000
+export WARMPOST_DATA=.data-social
+export WARMPOST_OIDC_ISSUER=https://id.example.com
+export WARMPOST_OIDC_CLIENT_ID=your-client-id
+export WARMPOST_OIDC_CLIENT_SECRET=your-client-secret
+export WARMPOST_SESSION_SECRET=your-64-hexadecimal-characters
 mise run serve
 ```
 
-Open <http://127.0.0.1:8000>. The server stores the inbox in `.data/hosted.sqlite3` by default. `mise run frontend-dev` starts Vite for interface development and proxies API calls to the Rust server.
+Open <http://localhost:8000>. Keep the origin exact, including the port; use localhost's secure-context treatment for development cookies. `mise run frontend-dev` runs Vite with an API proxy; change the origin and registered callback together if signing in through its port.
 
-Before upgrading a local single-printer installation, stop the server and back up its data directory. Keep the existing `WARMPOST_DEVICE_TOKEN` for the first start of the new release. [Migration and rollback](docs/coolify.md#upgrade-an-existing-single-printer-installation)
+This release starts fresh. Keep the old database separately and choose a new data directory. The server rejects legacy schemas without modifying their contents.
 
 ## Printers and receivers
 
-Everyone with the shared web password can send to any enabled printer and manage printers. Use one ESP32-S3 receiver per PD01. Each receiver uses its own device token to fetch jobs for its assigned printer. Power the ESP32-S3 SuperMini over USB and switch the PD01 on manually.
+1. Sign in, open **Printers**, enter a name and select **Add printer**.
+2. Copy its one-time device token into the receiver's private USB provisioning JSON. Use one receiver per printer. See [receiver setup](receiver/README.md).
+3. Share an invitation from the printer's controls, or select your own printer to test printing.
 
-1. Sign in and open **Printers**. Enter a name and select **Add printer**.
-2. Copy the one-time device token into the `token` field of the receiver’s private USB provisioning JSON. [Receiver build and USB setup](receiver/README.md)
-3. Select the destination under **Printer** in the print preview before you queue the post. Check the printer name in **Recent jobs** to confirm the destination.
+The device token authenticates hardware only. Protocol 2 firmware is required. **Last receiver contact** shows relay connectivity; **Sent to printer** records a completed Bluetooth transfer. Check paper to confirm physical output.
 
-An enabled printer can accept posts while its receiver is offline. The last receiver contact in **Printers** reports when the receiver reached the relay. Disabling a printer stops new sends and new claims. Already claimed jobs can finish. Unclaimed jobs stay assigned to their original printer and expire 24 hours after they were queued.
+## Deployment and checks
 
-## Deployment
-
-Deploy the single-container app through [Coolify](docs/coolify.md). Mount `/var/lib/warmpost` persistently, configure an HTTPS domain and supply runtime secrets.
-
-## Check
+Deploy the app and Pocket ID with [Coolify](docs/coolify.md). Keep their persistent storage and runtime secrets separate.
 
 ```sh
 mise run check
 ```
 
-This runs the Rust server and receiver tests, the provisioning tool's simulated USB checks, and the frontend checks. **Sent to printer** records a completed Bluetooth transfer. Check the paper to confirm physical printing.
+The checks cover the server, receiver state machine, USB provisioning tool, renderer and frontend. Live passkey/email recovery and physical printing require the deployment walkthrough in the Coolify guide.

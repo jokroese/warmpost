@@ -2,15 +2,21 @@
 
 Warmpost lets connected people send text and images that print automatically. Each post goes to selected connections or all eligible connections.
 
+## Accounts and printer ownership
+
+Accounts are open; invitations restrict access to each printer. Pocket ID manages passkeys and verified-email recovery. Warmpost identifies accounts by issuer and subject, never by email address.
+
+A printer belongs to one account and has a stable destination identity. Replacing hardware rotates its credential while preserving settings and connections. Deleting a printer revokes its credentials, invitations and connections and cancels work that has not been authorised to print. A later registration is a new destination.
+
 ## 1. Connection
 
 ### Purpose
 
-Establish who may send to whom through mutual agreement.
+Establish which accounts may send to a particular printer through an invitation.
 
 ### Operational principle
 
-One person shares an invitation through another channel. Another accepts. Both may initially send to each other. Either person can subsequently change what they permit without changing the other person’s receiving choices.
+A printer owner shares an invitation through another channel. Another person signs in and explicitly accepts. That account may then send to the inviting printer. The owner controls its receiving permissions.
 
 ### State
 
@@ -24,12 +30,12 @@ Create invitation, accept, cancel invitation, stop receiving, allow receiving ag
 
 ### Rules
 
-- Accepting an invitation initially grants permission in both directions.
-- Receiving permissions can subsequently diverge. Stopping posts from someone does not revoke their permission to receive yours.
-- A connection can remain established while receiving is permitted in only one direction.
+- Accepting an invitation grants only the accepting account permission to send to the inviting printer.
+- A reciprocal connection requires a separate invitation to the other printer.
+- An owner may stop receiving from an account and later allow it again. Accepting an old invitation cannot restore revoked permission.
 - Knowing someone’s identity does not grant sending permission.
 - Connections originate through shared links or QR codes.
-- Invitations are single-use and expiring in the proposed first version.
+- Invitations are single-use and expire after seven days.
 
 ## 2. Sending
 
@@ -97,7 +103,8 @@ Queue, configure, pause, resume, attempt printing, record outcome, cancel, expir
 
 ### Rules
 
-- Defaults apply immediately after printer setup; changing settings is optional.
+- Defaults apply immediately: printing at any time, seven-day delivery expiry and no per-sender or total output limits.
+- Optional limits count authorised attempts over a rolling 24 hours. Weekly hours use the printer’s named time zone, including daylight-saving changes.
 - Pending prints remain subject to current permission, schedule and rate limits.
 - Pausing printing preserves connections and receiving permissions.
 - Rate limits govern automatic output and are distinct from running out of paper.
@@ -113,13 +120,13 @@ Warmpost coordinates the concepts without making them intrinsic dependencies of 
 
 | Event                        | Application behaviour                                                                                |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Invitation accepted          | Establish a connection and grant receiving permission in both directions.                            |
+| Invitation accepted          | Grant the accepting account permission to send to the inviting printer.                            |
 | Audience picker opened       | Offer connections currently permitting posts from the author.                                        |
 | Send pressed                 | Resolve and freeze the eligible recipient set; create independent deliveries.                        |
 | Delivery accepted            | Queue content for automatic printing with an expiry.                                                 |
 | Printing conditions change   | Reconsider pending jobs against permission, schedule, readiness and rate limits.                     |
 | A job becomes eligible       | Attempt printing without requiring recipient approval.                                               |
-| Receiving permission revoked | Stop new deliveries and cancel affected pending prints once revocation takes effect at the receiver. |
+| Receiving permission revoked | Stop new deliveries and cancel affected pending prints before the final printing authorisation. |
 | Receiver reconnects          | Refresh permissions before resuming queued printing.                                                 |
 | A job expires                | Remove it from pending work.                                                                         |
 | Print outcome is uncertain   | Hold it from automatic retry and expose a current problem.                                           |
