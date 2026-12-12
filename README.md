@@ -56,3 +56,10 @@ mise run check
 ```
 
 The checks cover the server, receiver state machine, USB provisioning tool, renderer and frontend. Live passkey/email recovery and physical printing require the deployment walkthrough in the Coolify guide.
+
+## Better Auth prototype
+
+Try the isolated email-code signup, sign-in and invitation flow with
+`mise run auth-prototype` from this checkout. Open <http://localhost:8788> and use
+its local test inbox. No emails are sent and no real printers or accounts are
+changed. See the [prototype walkthrough](prototypes/better-auth/README.md).

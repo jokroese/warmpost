@@ -27,3 +27,11 @@ check = [
   "pnpm --dir frontend run typecheck",
   "pnpm --dir frontend run build",
 ]
+
+[tasks.auth-prototype]
+description = "Build and run the isolated Better Auth prototype with a local test inbox"
+run = [
+  "pnpm --dir prototypes/better-auth install --frozen-lockfile",
+  "pnpm --dir prototypes/better-auth run build",
+  "pnpm --dir prototypes/better-auth start",
+]
