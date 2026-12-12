@@ -4,11 +4,13 @@ Deploy Pocket ID as a separate **Service** and Warmpost as a Git-backed **Docker
 
 ## Pocket ID
 
-1. Create a **Docker Compose Empty** Service and paste [deploy/pocket-id.compose.yaml](../deploy/pocket-id.compose.yaml). This pins Pocket ID v3.0.0. Set its component domain to your permanent HTTPS identity hostname, for example `id.example.com`, and set the internal target port to `1411`. Browsers use `https://id.example.com` through the proxy. Leave host port mappings empty. [Coolify domain routing](https://coolify.io/docs/core/networking/domains)
-2. Set `POCKET_ID_ORIGIN=https://id.example.com`, `POCKET_ID_ENCRYPTION_KEY` from `openssl rand -base64 32`, and your SMTP host, port, sender, username, password and TLS mode. Keep secrets private. The origin must match the browser; changing it later affects passkeys. The stack persists `/app/data` and `/app/cache`. [Pocket ID installation](https://pocket-id.org/docs/setup/installation)
+The existing identity service is `https://id.jobi.is`. Its public discovery advertises the required S256 PKCE, signed identity tokens, email claims and authenticated introspection. Reuse this deployment; the Compose file is for a fresh installation. Confirm its open signup and verified-email recovery settings, then create the Warmpost client in step 5. Public discovery cannot confirm those account settings.
+
+1. Create a **Docker Compose Empty** Service and paste [deploy/pocket-id.compose.yaml](../deploy/pocket-id.compose.yaml). This pins Pocket ID v3.0.0. Set its component domain to your permanent HTTPS identity hostname, for example `id.example.com`, and set the internal target port to `1411`. Browsers use `https://id.jobi.is` through the proxy. Leave host port mappings empty. [Coolify domain routing](https://coolify.io/docs/core/networking/domains)
+2. Set `POCKET_ID_ORIGIN=https://id.jobi.is`, `POCKET_ID_ENCRYPTION_KEY` from `openssl rand -base64 32`, and your SMTP host, port, sender, username, password and TLS mode. Keep secrets private. The origin must match the browser; changing it later affects passkeys. The stack persists `/app/data` and `/app/cache`. [Pocket ID installation](https://pocket-id.org/docs/setup/installation)
 3. Verify Coolify's parsed volumes and domain, deploy, and create the administrator account. Register a second administrator passkey and store its recovery information separately.
 4. Verify that a new ordinary user can register without an invitation, confirm their email and add a passkey. The stack requires verified email and enables email login codes for ordinary users. Test delivery of a recovery code before inviting people. [Pocket ID email configuration](https://pocket-id.org/docs/configuration/email)
-5. Create a confidential OIDC client for Warmpost. Register exactly `https://warmpost.example.com/api/auth/callback`, replacing the origin with yours. Allow access for all users, including new registrations, and enable PKCE in the Security card. Warmpost requests `openid`, `profile` and `email` and requires verified email. Turn on Skip consent screen for this first-party client, or ensure users grant the email scope. Save the client ID and secret in Warmpost's runtime variables. [Pocket ID client settings](https://pocket-id.org/docs/guides/clients)
+5. Create a confidential OIDC client for Warmpost. Register exactly `https://warmpost.jobi.is/api/auth/callback`, replacing the origin with yours. Allow access for all users, including new registrations, and enable PKCE in the Security card. Warmpost requests `openid`, `profile` and `email` and requires verified email. Turn on Skip consent screen for this first-party client, or ensure users grant the email scope. Save the client ID and secret in Warmpost's runtime variables. [Pocket ID client settings](https://pocket-id.org/docs/guides/clients)
 
 The Service trusts forwarded proxy headers and has no published host port: keep it accessible through Coolify's proxy only. Existing Service definitions do not automatically follow changes to this repository; update saved Source Compose deliberately. Back up Pocket ID's data and encryption key together. [Coolify Services](https://coolify.io/docs/services/)
 
@@ -21,7 +23,7 @@ The Service trusts forwarded proxy headers and has no published host port: keep 
 | Base Directory | `/` |
 | Dockerfile Location | `/Dockerfile` |
 | Ports Exposes | `8000` |
-| Domain | Your HTTPS origin, for example `https://warmpost.example.com` |
+| Domain | Your HTTPS origin, for example `https://warmpost.jobi.is` |
 | Port Mappings | Empty |
 | Persistent Storage | A fresh volume mounted at `/var/lib/warmpost` |
 | Healthcheck | Image probe at `http://127.0.0.1:8000/healthz` |

@@ -28,7 +28,7 @@ Configure a confidential OIDC client in Pocket ID with callback `http://localhos
 ```sh
 export WARMPOST_ORIGIN=http://localhost:8000
 export WARMPOST_DATA=.data-social
-export WARMPOST_OIDC_ISSUER=https://id.example.com
+export WARMPOST_OIDC_ISSUER=https://id.jobi.is
 export WARMPOST_OIDC_CLIENT_ID=your-client-id
 export WARMPOST_OIDC_CLIENT_SECRET=your-client-secret
 export WARMPOST_SESSION_SECRET=your-64-hexadecimal-characters
