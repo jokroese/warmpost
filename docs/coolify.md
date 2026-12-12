@@ -16,13 +16,35 @@ The Service trusts forwarded proxy headers and has no published host port: keep 
 
 ## Account onboarding
 
-For a Warmpost-only identity service, set Pocket ID’s application name to **Warmpost**, enable open signup, require email verification and enable email login codes. These are provider settings; deploying Warmpost does not change them. Pocket ID v3 excludes administrators from emailed login codes unless **Include admins** is enabled.
+Warmpost uses Pocket ID’s hosted OIDC flow. Account credentials, email codes and verification links stay with Pocket ID; Warmpost does not proxy account APIs or replace the provider’s screens.
 
-Warmpost’s primary **Sign in with email** action opens Pocket ID’s `/login/alternative/email` page in a new tab. After entering a code, users return to Warmpost and choose **Continue to Warmpost**, which starts the normal browser-bound OIDC flow using the provider session. Already-signed-in users can continue immediately. This two-step path avoids Pocket ID v3’s passkey-first OIDC screen without relying on unsupported authentication-method parameters. Passkey sign-in remains available under **Need help signing in?**.
+### Provider settings
 
-The separate **Create an account** action is for new users. Account creation opens Pocket ID’s `/signup` page in a new tab, keeping Warmpost and any printer invitation available. Pocket ID v3 finishes passkey setup at `/settings/account`; users can skip adding a passkey and return to the original tab to choose **Continue to Warmpost**. Do not append an app return URL to signup: Pocket ID v3 does not support resuming an OIDC request from that page.
+In Pocket ID’s administration UI:
 
-Failed sign-ins return to Warmpost with retry or email-verification guidance. The original tab retains its invitation for retries in session storage for up to 24 hours, when storage is available. A successful OIDC callback carries the invitation through the server’s browser-bound transaction. Account creation and sign-in never accept a printer invitation automatically.
+1. Keep the application name **Warmpost**, open signup, required email verification and email login codes enabled. Pocket ID v3 excludes administrators from emailed login codes unless **Include admins** is enabled; use an ordinary account to test the public journey.
+2. In the **Warmpost** OIDC client, set the application launch URL to `https://warmpost.jobi.is/api/auth/login`, replacing the origin with yours. This gives users a working Warmpost tile in **My Apps** if they end up in their account settings.
+3. Enable **Skip consent screen** for this trusted first-party client. Leave **Requires users to authenticate again on each authorization** off: Pocket ID’s reauthentication step requires a passkey. Retain PKCE and access for all users.
+
+These are provider settings; deploying Warmpost does not change them. Keep the issuer, callback URL and client credentials unchanged. No custom redirect rules, email templates or extra API keys are needed.
+
+### Returning users
+
+**Sign in to Warmpost** opens the normal OIDC journey in the same tab. On Pocket ID’s sign-in page, choose **Other ways to sign in → Email me a login code** and enter the emailed code in the browser that requested it. Pocket ID resumes the OIDC request and returns to Warmpost automatically. An existing provider session can skip the sign-in step. Passkey users can use the main provider button.
+
+Pocket ID v3’s OIDC screen is passkey-first; it does not offer a supported email-first client setting. Warmpost explains the email option before navigation instead of using undocumented authentication parameters. The old `/api/auth/email` entry URL now starts this same OIDC journey. [Pocket ID sign-in methods](https://pocket-id.org/docs/guides/sign-in-methods)
+
+### New accounts
+
+**Create an account (new tab)** opens Pocket ID’s `/signup` page while keeping Warmpost and any printer invitation available. Enter account details, verify the email address, and optionally add a passkey. Return to the Warmpost tab and choose **Continue to Warmpost**. This starts a fresh OIDC request using the new provider session; the request cannot expire while the user is still setting up their account.
+
+Pocket ID v3 does not resume OIDC from signup, so this one manual return remains necessary. Do not append unsupported return parameters to signup. The setup instructions survive a reload of the original tab for up to 24 hours when session storage is available. If that tab was closed, open Warmpost again or use its **My Apps** tile. [Upstream signup continuation request](https://github.com/pocket-id/pocket-id/issues/1583)
+
+### Recovery and invitations
+
+Errors returned to Warmpost show retry or email-verification guidance. Pocket ID can also show its own verification screen: verify the address there, then return to Warmpost and sign in again. Provider outages show a temporary-unavailability message.
+
+The original tab retains its invitation in session storage for up to 24 hours when storage is available. A successful OIDC callback carries the invitation through the server’s browser-bound transaction. Account creation and sign-in never accept a printer invitation automatically.
 
 ## Warmpost application
 

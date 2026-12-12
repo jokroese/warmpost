@@ -405,21 +405,16 @@ fn begin_login(app: Arc<App>, query: LoginQuery) -> Result<Response> {
 fn sign_in_error(error: ApiError) -> Response {
     let reason = match error.status {
         StatusCode::FORBIDDEN => "verify-email",
-        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => "unavailable",
         StatusCode::TOO_MANY_REQUESTS => "rate-limit",
         _ => "retry",
     };
     Redirect::to(&format!("/?signin_error={reason}")).into_response()
 }
 
-async fn email_signin(State(app): State<Arc<App>>) -> Response {
-    match &app.oidc {
-        Some(provider) => Redirect::to(&provider.email_login_page()).into_response(),
-        None => sign_in_error(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Sign-in is unavailable.",
-        )),
-    }
+// Keep old email-entry bookmarks on the supported OIDC journey.
+async fn email_signin(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Response {
+    login(State(app), Query(query)).await
 }
 
 async fn signup(State(app): State<Arc<App>>) -> Response {

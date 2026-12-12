@@ -183,7 +183,7 @@
     csrfToken = session.csrf_token;
     accountName = session.account_name;
     signInError = "";
-    try { sessionStorage.removeItem("warmpost-signin-invitation"); } catch { /* Optional retry context. */ }
+    try { sessionStorage.removeItem("warmpost-signin-invitation"); sessionStorage.removeItem("warmpost-account-setup"); } catch { /* Optional retry context. */ }
     screen = "signed-in";
     await Promise.all([refreshJobs(), refreshPrinters(), refreshConnections()]);
   }
@@ -513,7 +513,7 @@
     const params = new URL(window.location.href).searchParams;
     signInError = params.get("signin_error") ?? "";
     inviteToken = params.get("invite") ?? "";
-    if (signInError && !inviteToken) {
+    if (!inviteToken) {
       try {
         const saved = JSON.parse(sessionStorage.getItem("warmpost-signin-invitation") ?? "null");
         if (saved && /^[a-f0-9]{64}$/.test(saved.token) && Date.now() - saved.saved < 24 * 60 * 60 * 1000) inviteToken = saved.token;

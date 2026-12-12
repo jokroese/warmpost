@@ -666,6 +666,10 @@ fn sign_in_errors_return_to_the_app_without_exposing_provider_details() {
         (ApiError::forbidden("private error"), "verify-email"),
         (ApiError::unauthorised("private error"), "retry"),
         (
+            ApiError::new(StatusCode::BAD_GATEWAY, "private provider error"),
+            "unavailable",
+        ),
+        (
             ApiError::new(StatusCode::TOO_MANY_REQUESTS, "private error"),
             "rate-limit",
         ),
