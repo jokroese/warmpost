@@ -277,7 +277,8 @@ async fn receive<'stack>(
                         if let Some(state) = outcome.and_then(ReportOutcome::journal_update) {
                             store(storage, key, state);
                         }
-                        outcome == Some(ReportOutcome::Accepted) && Instant::now() < job.deadline
+                        outcome.is_some_and(ReportOutcome::permits_transfer)
+                            && Instant::now() < job.deadline
                     },
                 )
                 .await;

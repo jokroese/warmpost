@@ -268,6 +268,12 @@ async fn read_response(
                 .map(Response::Status)
                 .ok_or(Error::Headers)
         }
+        (Request::Status, _) => {
+            let decision = field(headers, "X-Warmpost-Decision").ok();
+            DeliveryStatus::from_http_status(status, decision)
+                .map(Response::Status)
+                .ok_or(Error::Status(status))
+        }
         _ => Err(Error::Status(status)),
     }
 }

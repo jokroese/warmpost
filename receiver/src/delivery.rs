@@ -153,6 +153,7 @@ impl State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReportOutcome {
     Accepted,
+    Authorised,
     Deferred,
     Closed,
 }
@@ -161,6 +162,7 @@ impl ReportOutcome {
     pub fn from_status(state: State, status: u16, decision: Option<&[u8]>) -> Option<Self> {
         match (state, status, decision) {
             (State::Deferred | State::Closed, _, _) => None,
+            (State::Attempting, 204, Some(b"authorised")) => Some(Self::Authorised),
             (_, 204, None) => Some(Self::Accepted),
             (State::Attempting, 409, Some(b"deferred")) => Some(Self::Deferred),
             (State::Received | State::Attempting, 410, Some(b"cancelled")) => Some(Self::Closed),
@@ -168,9 +170,13 @@ impl ReportOutcome {
         }
     }
 
+    pub fn permits_transfer(self) -> bool {
+        self == Self::Authorised
+    }
+
     pub fn journal_update(self) -> Option<State> {
         match self {
-            Self::Accepted => None,
+            Self::Accepted | Self::Authorised => None,
             Self::Deferred => Some(State::Deferred),
             Self::Closed => Some(State::Closed),
         }
@@ -185,6 +191,13 @@ pub enum DeliveryStatus {
 }
 
 impl DeliveryStatus {
+    pub fn from_http_status(status: u16, decision: Option<&[u8]>) -> Option<Self> {
+        match (status, decision) {
+            (404, Some(b"unrelated")) => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
     pub fn parse(state: &str, attempted: bool, claimed: bool) -> Option<Self> {
         match (state, attempted) {
             ("queued" | "received", false) => Some(Self::WaitingForAuthorisation { claimed }),
@@ -214,10 +227,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_final_acknowledgement_allows_transfer() {
+    fn only_a_fresh_final_authorisation_allows_transfer() {
         let response =
             |code, decision| ReportOutcome::from_status(State::Attempting, code, decision);
-        assert_eq!(response(204, None), Some(ReportOutcome::Accepted));
+        let replay = response(204, None).unwrap();
+        assert_eq!(replay, ReportOutcome::Accepted);
+        assert!(!replay.permits_transfer());
+        assert!(response(204, Some(b"authorised")).is_some_and(ReportOutcome::permits_transfer));
+        assert!(!response(200, Some(b"authorised")).is_some_and(ReportOutcome::permits_transfer));
+        assert_eq!(
+            ReportOutcome::from_status(State::Received, 204, Some(b"authorised")),
+            None
+        );
         assert_eq!(
             response(409, Some(b"deferred")).and_then(ReportOutcome::journal_update),
             Some(State::Deferred)
@@ -250,6 +271,19 @@ mod tests {
         let state = closed.reconcile(State::Received).unwrap();
         assert_eq!(state, State::Closed);
         assert!(state.terminal());
+    }
+
+    #[test]
+    fn a_reassigned_receiver_closes_the_old_record_only_on_confirmed_status() {
+        assert_eq!(DeliveryStatus::from_http_status(404, None), None);
+        assert_eq!(
+            DeliveryStatus::from_http_status(401, Some(b"unrelated")),
+            None
+        );
+        let unrelated = DeliveryStatus::from_http_status(404, Some(b"unrelated")).unwrap();
+        for previous in [State::Received, State::Sent, State::Uncertain] {
+            assert_eq!(unrelated.reconcile(previous), Some(State::Closed));
+        }
     }
 
     #[test]
