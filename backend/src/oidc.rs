@@ -139,6 +139,13 @@ impl Oidc {
         )
     }
 
+    pub fn email_login_page(&self) -> String {
+        format!(
+            "{}/login/alternative/email",
+            self.settings.issuer.as_str().trim_end_matches('/')
+        )
+    }
+
     fn client(&self) -> Arc<ProviderClient> {
         self.client.read().expect("OIDC client lock").clone()
     }
@@ -568,6 +575,10 @@ mod tests {
         let oidc = Oidc::new(APP_ORIGIN, &issuer, "warmpost", CLIENT_SECRET)
             .await
             .unwrap();
+        assert_eq!(
+            oidc.email_login_page(),
+            format!("{issuer}/login/alternative/email")
+        );
         assert_eq!(oidc.account_page(true), format!("{issuer}/signup"));
         assert_eq!(
             oidc.account_page(false),

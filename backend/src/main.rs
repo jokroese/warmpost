@@ -210,6 +210,7 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/auth/login", get(login))
         .route("/api/auth/callback", get(login_callback))
         .route("/api/auth/signup", get(signup))
+        .route("/api/auth/email", get(email_signin))
         .route("/api/auth/account", get(account_settings))
         .route("/api/connections", get(connections))
         .route("/api/invitations/{token}", get(inspect_invitation))
@@ -409,6 +410,16 @@ fn sign_in_error(error: ApiError) -> Response {
         _ => "retry",
     };
     Redirect::to(&format!("/?signin_error={reason}")).into_response()
+}
+
+async fn email_signin(State(app): State<Arc<App>>) -> Response {
+    match &app.oidc {
+        Some(provider) => Redirect::to(&provider.email_login_page()).into_response(),
+        None => sign_in_error(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is unavailable.",
+        )),
+    }
 }
 
 async fn signup(State(app): State<Arc<App>>) -> Response {

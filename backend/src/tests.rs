@@ -688,7 +688,12 @@ fn sign_in_errors_return_to_the_app_without_exposing_provider_details() {
 async fn account_entry_routes_return_to_the_app_when_sign_in_is_unavailable() {
     let dir = TestDir::new();
     let app = dir.router();
-    for path in ["/api/auth/login", "/api/auth/signup", "/api/auth/account"] {
+    for path in [
+        "/api/auth/login",
+        "/api/auth/signup",
+        "/api/auth/account",
+        "/api/auth/email",
+    ] {
         let response = request(&app, "GET", path, None, &[]).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(

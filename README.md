@@ -6,7 +6,7 @@ Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web 
 
 ## Accounts and connections
 
-Anyone can create an account through Pocket ID using a passkey and a verified email address. Email login codes provide recovery. Each printer belongs to one account. Its owner shares single-use invitation links or QR codes: accepting Bob's invitation lets Alice send to Bob's printer. It grants no management rights or reciprocal access.
+Anyone can create an account through Pocket ID with a verified email address. Email login codes are the default sign-in method; passkeys are optional. Each printer belongs to one account. Its owner shares single-use invitation links or QR codes: accepting Bob's invitation lets Alice send to Bob's printer. It grants no management rights or reciprocal access.
 
 Select one or several connected printers, or **All connections**, in the preview. Your own printers are also available for explicit selection. The audience is fixed when you send; retrying a submission cannot add recipients or duplicate deliveries. Offline and paused printers can still receive queued posts.
 
