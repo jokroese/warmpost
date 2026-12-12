@@ -1,4 +1,5 @@
 mod auth;
+mod oidc;
 mod store;
 
 use std::{
@@ -13,10 +14,10 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -111,34 +112,55 @@ struct App {
     auth: Auth,
     login_rate: RateLimit,
     render_rate: RateLimit,
-    login_slots: Arc<Semaphore>,
+    oidc: Option<oidc::Oidc>,
     render_slots: Arc<Semaphore>,
 }
 
 impl App {
-    fn new(store: Store, auth: Auth) -> Self {
+    fn new(store: Store, auth: Auth, oidc: Option<oidc::Oidc>) -> Self {
         Self {
             store,
             auth,
-            login_rate: RateLimit::per_minute(6),
-            render_rate: RateLimit::per_minute(30),
-            login_slots: Arc::new(Semaphore::new(1)),
+            login_rate: RateLimit::per_minute(120),
+            render_rate: RateLimit::per_minute(600),
+            oidc,
             render_slots: Arc::new(Semaphore::new(2)),
         }
     }
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Login {
-    password: String,
+struct LoginQuery {
+    invite: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submit {
     preview_id: String,
-    printer_id: String,
+    #[serde(default)]
+    printer_ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+    idempotency_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateGrant {
+    allowed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeliveryQuery {
+    sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -184,20 +206,43 @@ struct PreviewUpload {
 fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
     Router::new()
         .route("/healthz", get(ready))
-        .route(
-            "/api/session",
-            get(current_session).post(login).delete(logout),
-        )
+        .route("/api/session", get(current_session).delete(logout))
+        .route("/api/auth/login", get(login))
+        .route("/api/auth/callback", get(login_callback))
+        .route("/api/connections", get(connections))
+        .route("/api/invitations/{token}", get(inspect_invitation))
+        .route("/api/invitations/{token}/accept", post(accept_invitation))
         .route("/api/previews", post(create_preview))
         .route("/api/previews/{image}", get(preview_png))
         .route("/api/jobs", get(recent).post(submit))
         .route("/api/jobs/{id}/cancel", post(cancel))
         .route("/api/jobs/{id}/resolve", post(resolve))
         .route("/api/printers", get(printers).post(create_printer))
-        .route("/api/printers/{id}", axum::routing::patch(update_printer))
+        .route(
+            "/api/printers/{id}",
+            axum::routing::patch(update_printer).delete(delete_printer),
+        )
+        .route(
+            "/api/printers/{id}/settings",
+            get(printer_settings).put(update_printer_settings),
+        )
+        .route(
+            "/api/printers/{id}/invitations",
+            get(invitations).post(create_invitation),
+        )
+        .route(
+            "/api/printers/{id}/invitations/{invitation}",
+            axum::routing::delete(cancel_invitation),
+        )
+        .route("/api/printers/{id}/connections", get(grants))
+        .route(
+            "/api/printers/{id}/connections/{account}",
+            axum::routing::patch(update_grant),
+        )
         .route("/api/printers/{id}/rotate", post(rotate_printer))
         .route("/api/device/claim", post(claim))
         .route("/api/device/jobs/{id}/report", post(report))
+        .route("/api/device/jobs/{id}/status", post(delivery_status))
         .route_service("/", ServeFile::new(static_dir.join("index.html")))
         .nest_service("/assets", ServeDir::new(static_dir.join("assets")))
         .layer(middleware::from_fn(response_headers))
@@ -294,40 +339,120 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 async fn authenticate(app: &App, headers: &HeaderMap, mutation: bool) -> Result<Session> {
-    let session = app.auth.read_session(headers)?;
+    let mut session = app.auth.read_session(headers)?;
     if mutation {
         app.auth.check_csrf(headers, &session)?;
     }
     let store = app.store.clone();
     let key = session.key;
-    if !blocking(move || store.has_session(&key, now())).await? {
-        return Err(ApiError::unauthorised("Sign in to continue."));
+    let mut record = blocking(move || store.session_account(&key, now()))
+        .await?
+        .ok_or_else(|| ApiError::unauthorised("Sign in to continue."))?;
+    if let Some(provider) = &app.oidc {
+        if now() - record.checked_at >= 60 {
+            match provider.is_active(&record.provider_token).await {
+                Ok(false) => {
+                    let store = app.store.clone();
+                    blocking(move || store.delete_session(&key)).await?;
+                    return Err(ApiError::unauthorised(
+                        "Your sign-in has ended. Sign in again.",
+                    ));
+                }
+                Ok(true) => {
+                    let store = app.store.clone();
+                    blocking(move || store.touch_session(&key, now())).await?;
+                }
+                // An outage does not extend the fixed, token-bounded session expiry.
+                Err(_) => eprintln!("Identity provider revalidation unavailable"),
+            }
+            let store = app.store.clone();
+            record = blocking(move || store.session_account(&key, now()))
+                .await?
+                .ok_or_else(|| ApiError::unauthorised("Your sign-in has ended. Sign in again."))?;
+        }
     }
+    session.account_id = record.account.id;
+    session.account_name = record.account.name;
     Ok(session)
 }
 
-async fn login(State(app): State<Arc<App>>, request: Request) -> Result<impl IntoResponse> {
-    app.auth.check_origin(request.headers())?;
+async fn login(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Result<Response> {
     app.login_rate
-        .check("Too many sign-in attempts. Try again in a minute.")?;
-    let slot = app
-        .login_slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::limited("Another sign-in is in progress. Try again shortly."))?;
-    let Login { password } = read_json(request, SMALL_BODY).await?;
-    let (session, cookie) = blocking(move || {
-        let _slot = slot;
-        if !auth::verify_password(&password, &app.auth.password_hash) {
-            return Err(ApiError::unauthorised("The password is incorrect."));
+        .check("Too many sign-in requests. Try again shortly.")?;
+    let provider = app
+        .oidc
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is unavailable."))?;
+    if let Some(token) = &query.invite {
+        validate_invitation_token(token)?;
+    }
+    let (url, cookie) = provider.begin(query.invite)?;
+    let mut response = Redirect::to(&url).into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(response)
+}
+
+async fn login_callback(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    match complete_login(app, headers, query).await {
+        Ok(mut response) => {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, oidc::expired_cookie());
+            response
         }
-        let (session, cookie) = app.auth.mint();
-        app.store
-            .create_session(&session.key, now() + SESSION_SECONDS)?;
-        Ok((session, cookie))
+        // A stale callback must not clear a newer browser-bound sign-in transaction.
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn complete_login(
+    app: Arc<App>,
+    headers: HeaderMap,
+    query: CallbackQuery,
+) -> Result<Response> {
+    let provider = app
+        .oidc
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is unavailable."))?;
+    let login = provider
+        .complete(
+            &headers,
+            query.state.as_deref().unwrap_or_default(),
+            query.code.as_deref(),
+        )
+        .await?;
+    let destination = match login.invitation {
+        Some(token) => {
+            validate_invitation_token(&token)?;
+            format!("/?invite={token}")
+        }
+        None => "/".to_owned(),
+    };
+    let (session, cookie) = app.auth.mint();
+    let expires =
+        now() + SESSION_SECONDS.min(login.expires_in.as_secs().min(i64::MAX as u64) as i64);
+    blocking(move || {
+        let account = app.store.upsert_identity(
+            &login.identity.issuer,
+            &login.identity.subject,
+            &login.identity.name,
+        )?;
+        app.store.create_session(
+            &session.key,
+            &account.id,
+            expires,
+            &login.access_token,
+            now(),
+        )
     })
     .await?;
-    Ok(([(header::SET_COOKIE, cookie)], Json(session)))
+    let mut response = Redirect::to(&destination).into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(response)
 }
 
 async fn current_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Session>> {
@@ -335,7 +460,8 @@ async fn current_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    let session = authenticate(&app, &headers, true).await?;
+    let session = app.auth.read_session(&headers)?;
+    app.auth.check_csrf(&headers, &session)?;
     blocking(move || app.store.delete_session(&session.key)).await?;
     Ok((
         StatusCode::NO_CONTENT,
@@ -344,7 +470,7 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<impl 
 }
 
 async fn create_preview(State(app): State<Arc<App>>, request: Request) -> Result<Json<PreviewId>> {
-    authenticate(&app, request.headers(), true).await?;
+    let session = authenticate(&app, request.headers(), true).await?;
     app.render_rate
         .check("Too many previews. Try again in a minute.")?;
     let slot = app
@@ -378,7 +504,9 @@ async fn create_preview(State(app): State<Arc<App>>, request: Request) -> Result
         let raster = render::Raster::from_packed(upload.height, bytes)
             .map_err(|message| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message))?;
         Ok(Json(PreviewId {
-            id: app.store.create_preview(raster, now())?,
+            id: app
+                .store
+                .create_preview(&session.account_id, raster, now())?,
         }))
     })
     .await
@@ -390,7 +518,7 @@ async fn preview_png(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     const MISSING: &str = "Preview not found. Make a new preview.";
-    authenticate(&app, &headers, false).await?;
+    let session = authenticate(&app, &headers, false).await?;
     let id = canonical_id(image.strip_suffix(".png").unwrap_or_default(), MISSING)?;
     app.render_rate
         .check("Too many previews. Try again in a minute.")?;
@@ -403,7 +531,7 @@ async fn preview_png(
         let _slot = slot;
         let raster = app
             .store
-            .raster(&id, now())?
+            .raster(&session.account_id, &id, now())?
             .ok_or_else(|| ApiError::missing(MISSING))?;
         raster.preview().map_err(|error| {
             eprintln!("Preview encoding failed: {error}");
@@ -414,21 +542,27 @@ async fn preview_png(
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
-async fn submit(State(app): State<Arc<App>>, request: Request) -> Result<Json<store::Job>> {
-    authenticate(&app, request.headers(), true).await?;
+async fn submit(State(app): State<Arc<App>>, request: Request) -> Result<Json<store::Submission>> {
+    let session = authenticate(&app, request.headers(), true).await?;
     let body: Submit = read_json(request, SMALL_BODY).await?;
     let id = canonical_id(&body.preview_id, "Preview not found. Make a new preview.")?;
-    let printer_id = canonical_id_or_default(&body.printer_id)?;
-    Ok(Json(
-        blocking(move || app.store.submit(&id, &printer_id, now())).await?,
-    ))
-}
-
-fn canonical_id_or_default(value: &str) -> Result<String> {
-    if value == "default" {
-        return Ok(value.to_owned());
+    canonical_id(&body.idempotency_key, "The submission key is invalid.")?;
+    for id in &body.printer_ids {
+        canonical_id(id, "Printer not found.")?;
     }
-    canonical_id(value, "Printer not found.")
+    Ok(Json(
+        blocking(move || {
+            app.store.submit(
+                &session.account_id,
+                &id,
+                &body.printer_ids,
+                body.all,
+                &body.idempotency_key,
+                now(),
+            )
+        })
+        .await?,
+    ))
 }
 
 fn new_device_token() -> (String, [u8; 32]) {
@@ -443,18 +577,24 @@ async fn printers(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<store::Printer>>> {
-    authenticate(&app, &headers, false).await?;
-    Ok(Json(blocking(move || app.store.printers()).await?))
+    let session = authenticate(&app, &headers, false).await?;
+    Ok(Json(
+        blocking(move || app.store.printers(&session.account_id)).await?,
+    ))
 }
 
 async fn create_printer(
     State(app): State<Arc<App>>,
     request: Request,
 ) -> Result<Json<PrinterWithToken>> {
-    authenticate(&app, request.headers(), true).await?;
+    let session = authenticate(&app, request.headers(), true).await?;
     let CreatePrinter { name } = read_json(request, SMALL_BODY).await?;
     let (token, digest) = new_device_token();
-    let printer = blocking(move || app.store.create_printer(&name, &digest)).await?;
+    let printer = blocking(move || {
+        app.store
+            .create_printer(&session.account_id, &name, &digest)
+    })
+    .await?;
     Ok(Json(PrinterWithToken { printer, token }))
 }
 
@@ -463,16 +603,20 @@ async fn update_printer(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<store::Printer>> {
-    authenticate(&app, request.headers(), true).await?;
-    let id = canonical_id_or_default(&id)?;
+    let session = authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
     let update: UpdatePrinter = read_json(request, SMALL_BODY).await?;
     if update.name.is_none() && update.enabled.is_none() {
         return Err(ApiError::conflict("No printer change was supplied."));
     }
     Ok(Json(
         blocking(move || {
-            app.store
-                .update_printer(&id, update.name.as_deref(), update.enabled)
+            app.store.update_printer(
+                &session.account_id,
+                &id,
+                update.name.as_deref(),
+                update.enabled,
+            )
         })
         .await?,
     ))
@@ -483,17 +627,23 @@ async fn rotate_printer(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Json<PrinterWithToken>> {
-    authenticate(&app, request.headers(), true).await?;
-    let id = canonical_id_or_default(&id)?;
+    let session = authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
     let _: serde_json::Value = read_json(request, SMALL_BODY).await?;
     let (token, digest) = new_device_token();
-    let printer = blocking(move || app.store.rotate_printer(&id, &digest)).await?;
+    let printer = blocking(move || {
+        app.store
+            .rotate_printer(&session.account_id, &id, &digest, now())
+    })
+    .await?;
     Ok(Json(PrinterWithToken { printer, token }))
 }
 
 async fn recent(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Vec<store::Job>>> {
-    authenticate(&app, &headers, false).await?;
-    Ok(Json(blocking(move || app.store.recent(now())).await?))
+    let session = authenticate(&app, &headers, false).await?;
+    Ok(Json(
+        blocking(move || app.store.recent(&session.account_id, now())).await?,
+    ))
 }
 
 async fn cancel(
@@ -501,9 +651,9 @@ async fn cancel(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
-    authenticate(&app, &headers, true).await?;
+    let session = authenticate(&app, &headers, true).await?;
     let id = canonical_id(&id, "Post not found.")?;
-    if !blocking(move || app.store.cancel(&id, now())).await? {
+    if !blocking(move || app.store.cancel(&session.account_id, &id, now())).await? {
         return Err(ApiError::conflict("The post can no longer be cancelled."));
     }
     Ok(Json(serde_json::json!({"state": "cancelled"})))
@@ -514,13 +664,16 @@ async fn resolve(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<store::Job>> {
-    authenticate(&app, &headers, true).await?;
+    let session = authenticate(&app, &headers, true).await?;
     let id = canonical_id(&id, "Post not found.")?;
-    Ok(Json(blocking(move || app.store.resolve(&id)).await?))
+    Ok(Json(
+        blocking(move || app.store.resolve(&session.account_id, &id)).await?,
+    ))
 }
 
 async fn claim(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
     let token = app.auth.device_token(&headers)?.to_owned();
+    check_device_protocol(&headers)?;
     let printer_id = blocking({
         let store = app.store.clone();
         move || store.device_printer(&token, now())
@@ -558,8 +711,9 @@ async fn report(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     request: Request,
-) -> Result<StatusCode> {
+) -> Result<Response> {
     let token = app.auth.device_token(request.headers())?.to_owned();
+    check_device_protocol(request.headers())?;
     let printer_id = blocking({
         let store = app.store.clone();
         move || store.device_printer(&token, now())
@@ -576,29 +730,252 @@ async fn report(
             "The raster digest does not match this delivery.",
         ));
     }
-    blocking(move || app.store.report(&printer_id, &id, &sha256, state, now())).await?;
+    let outcome = blocking(move || app.store.report_live(&printer_id, &id, &sha256, state)).await?;
+    Ok(match outcome {
+        store::ReportOutcome::Authorised => (
+            StatusCode::NO_CONTENT,
+            [("x-warmpost-decision", "authorised")],
+        )
+            .into_response(),
+        store::ReportOutcome::Accepted => StatusCode::NO_CONTENT.into_response(),
+        store::ReportOutcome::Deferred => {
+            (StatusCode::CONFLICT, [("x-warmpost-decision", "deferred")]).into_response()
+        }
+        store::ReportOutcome::Cancelled => {
+            (StatusCode::GONE, [("x-warmpost-decision", "cancelled")]).into_response()
+        }
+    })
+}
+
+fn validate_invitation_token(token: &str) -> Result<()> {
+    if token.len() == 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::missing("Invitation not found."))
+    }
+}
+
+fn check_device_protocol(headers: &HeaderMap) -> Result<()> {
+    if headers
+        .get("x-warmpost-protocol")
+        .and_then(|v| v.to_str().ok())
+        == Some("2")
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "Update this receiver to protocol 2.",
+        ))
+    }
+}
+
+async fn connections(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<store::Printer>>> {
+    let session = authenticate(&app, &headers, false).await?;
+    Ok(Json(
+        blocking(move || app.store.connections(&session.account_id)).await?,
+    ))
+}
+
+async fn inspect_invitation(
+    State(app): State<Arc<App>>,
+    Path(token): Path<String>,
+) -> Result<Json<store::InvitationView>> {
+    validate_invitation_token(&token)?;
+    Ok(Json(
+        blocking(move || app.store.inspect_invitation(&token, now()))
+            .await?
+            .ok_or_else(|| ApiError::missing("Invitation not found or expired."))?,
+    ))
+}
+
+async fn accept_invitation(
+    State(app): State<Arc<App>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<store::Printer>> {
+    let session = authenticate(&app, &headers, true).await?;
+    validate_invitation_token(&token)?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .accept_invitation_live(&session.account_id, &token)
+        })
+        .await?,
+    ))
+}
+
+async fn delete_printer(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode> {
+    let session = authenticate(&app, &headers, true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    blocking(move || app.store.delete_printer(&session.account_id, &id, now())).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn printer_settings(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<store::PrinterPolicy>> {
+    let session = authenticate(&app, &headers, false).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    Ok(Json(
+        blocking(move || app.store.printer_policy(&session.account_id, &id)).await?,
+    ))
+}
+
+async fn update_printer_settings(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Json<store::PrinterPolicy>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    let policy: store::PrinterPolicy = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .update_printer_policy(&session.account_id, &id, &policy)
+        })
+        .await?,
+    ))
+}
+
+async fn invitations(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<store::Invitation>>> {
+    let session = authenticate(&app, &headers, false).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    Ok(Json(
+        blocking(move || app.store.invitations(&session.account_id, &id, now())).await?,
+    ))
+}
+
+async fn create_invitation(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<store::CreatedInvitation>> {
+    let session = authenticate(&app, &headers, true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    Ok(Json(
+        blocking(move || app.store.create_invitation(&session.account_id, &id, now())).await?,
+    ))
+}
+
+async fn cancel_invitation(
+    State(app): State<Arc<App>>,
+    Path((id, invitation)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode> {
+    let session = authenticate(&app, &headers, true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    let invitation = canonical_id(&invitation, "Invitation not found.")?;
+    blocking(move || {
+        app.store
+            .cancel_invitation(&session.account_id, &id, &invitation, now())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn grants(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<store::Grant>>> {
+    let session = authenticate(&app, &headers, false).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    Ok(Json(
+        blocking(move || app.store.grants(&session.account_id, &id)).await?,
+    ))
+}
+
+async fn update_grant(
+    State(app): State<Arc<App>>,
+    Path((id, sender)): Path<(String, String)>,
+    request: Request,
+) -> Result<Json<store::Grant>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let id = canonical_id(&id, "Printer not found.")?;
+    let sender = canonical_id(&sender, "Connection not found.")?;
+    let update: UpdateGrant = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .update_grant(&session.account_id, &id, &sender, update.allowed, now())
+        })
+        .await?,
+    ))
+}
+
+async fn delivery_status(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response> {
+    let token = app.auth.device_token(request.headers())?.to_owned();
+    check_device_protocol(request.headers())?;
+    let id = canonical_id(&id, "Delivery not found.")?;
+    let query: DeliveryQuery = read_json(request, SMALL_BODY).await?;
+    let result = blocking(move || {
+        let device = app.store.device_printer(&token, now())?;
+        match app.store.delivery_state(&device, &id, &query.sha256, now()) {
+            Ok(status) => Ok(Some(status)),
+            Err(error) if error.status == StatusCode::NOT_FOUND => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await?;
+    Ok(match result {
+        Some(status) => Json(status).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [("x-warmpost-decision", "unrelated")],
+        )
+            .into_response(),
+    })
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if let Some(command) = env::args().nth(1) {
-        anyhow::ensure!(command == "hash-password", "unknown command");
-        return auth::hash_password();
-    }
     let required = |key: &str| env::var(key).with_context(|| format!("{key} is required"));
     let origin = required("WARMPOST_ORIGIN")?;
-    let auth = Auth::new(
+    let auth = Auth::new(&origin, &required("WARMPOST_SESSION_SECRET")?)?;
+    let oidc = oidc::Oidc::new(
         &origin,
-        required("WARMPOST_PASSWORD_HASH")?,
-        &required("WARMPOST_SESSION_SECRET")?,
-    )?;
+        &required("WARMPOST_OIDC_ISSUER")?,
+        &required("WARMPOST_OIDC_CLIENT_ID")?,
+        &required("WARMPOST_OIDC_CLIENT_SECRET")?,
+    )
+    .await?;
     let static_dir =
         env::var_os("WARMPOST_STATIC").map_or_else(|| "frontend/dist".into(), PathBuf::from);
     let data_dir = env::var_os("WARMPOST_DATA").map_or_else(|| ".data".into(), PathBuf::from);
-    std::fs::create_dir_all(&data_dir).context("could not create the inbox data directory")?;
-    let legacy_token = env::var("WARMPOST_DEVICE_TOKEN").ok();
-    let store = Store::open(data_dir.join("hosted.sqlite3"), legacy_token.as_deref())?;
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory
+        .create(&data_dir)
+        .context("could not create the private inbox data directory")?;
+    let store = Store::open(data_dir.join("hosted.sqlite3"))?;
     store.cleanup(now())?;
 
     let cleanup_store = store.clone();
@@ -624,7 +1001,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("Warmpost listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        router(Arc::new(App::new(store, auth)), static_dir),
+        router(Arc::new(App::new(store, auth, Some(oidc))), static_dir),
     )
     .with_graceful_shutdown(shutdown())
     .await?;

@@ -1,56 +1,64 @@
-use std::sync::LazyLock;
-
-use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
     ColorType, DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage,
     codecs::jpeg::JpegEncoder,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use super::*;
 
 const ORIGIN: &str = "https://warmpost.example";
-const DEVICE_TOKEN: &str = "device-token-fixture-not-a-real-credential";
 const SECRET: &str = "ef36f91d7b32e8fa22f0cdf4841bfe9c72e4203c51487630852035c89b950c77";
-static HASH: LazyLock<String> = LazyLock::new(|| {
-    Argon2::default()
-        .hash_password(
-            b"test",
-            &SaltString::encode_b64(b"test-server-salt").unwrap(),
-        )
-        .unwrap()
-        .to_string()
-});
 
 struct TestDir(PathBuf);
-
 impl TestDir {
     fn new() -> Self {
         let dir = env::temp_dir().join(format!("warmpost-test-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         Self(dir)
     }
-
     fn store(&self) -> Store {
-        Store::open(self.0.join("test.sqlite3"), None).unwrap()
+        Store::open(self.0.join("test.sqlite3")).unwrap()
     }
-
-    fn register_printer(&self) -> String {
-        self.store()
-            .create_printer("Desk", &Sha256::digest(DEVICE_TOKEN).into())
-            .unwrap()
-            .id
-    }
-
     fn router(&self) -> Router {
-        let auth = Auth::new(ORIGIN, HASH.clone(), SECRET).unwrap();
-        super::router(Arc::new(App::new(self.store(), auth)), self.0.clone())
+        super::router(
+            Arc::new(App::new(
+                self.store(),
+                Auth::new(ORIGIN, SECRET).unwrap(),
+                None,
+            )),
+            self.0.clone(),
+        )
+    }
+    fn account(&self, name: &str) -> (String, String, String) {
+        let store = self.store();
+        let account = store
+            .upsert_identity("https://identity.example", name, name)
+            .unwrap();
+        let (session, cookie) = Auth::new(ORIGIN, SECRET).unwrap().mint();
+        store
+            .create_session(
+                &session.key,
+                &account.id,
+                now() + 3600,
+                "test-provider-token",
+                now(),
+            )
+            .unwrap();
+        (
+            account.id,
+            cookie
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned(),
+            session.csrf_token,
+        )
     }
 }
-
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -100,98 +108,92 @@ fn preview_upload(post: render::Post) -> Value {
     })
 }
 
-async fn sign_in(app: &Router) -> (String, String) {
-    let response = request(
-        app,
-        "POST",
-        "/api/session",
-        Some(json!({"password":"test"})),
-        &[("origin", ORIGIN)],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
-    assert!(cookie.contains("; Secure; HttpOnly; SameSite=Strict"));
-    let cookie = cookie.split_once(';').unwrap().0.to_owned();
-    let csrf = response_json(response).await["csrf_token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    (cookie, csrf)
-}
-
 #[tokio::test]
-async fn checks_credential_separation_csrf_and_logout() {
+async fn sessions_require_csrf_and_remain_separate_from_device_credentials() {
     let dir = TestDir::new();
-    dir.register_printer();
     let app = dir.router();
+    let (_, cookie, csrf) = dir.account("alice");
     assert_eq!(
-        request(&app, "GET", "/healthz", None, &[]).await.status(),
-        StatusCode::OK
-    );
-    let bearer = format!("Bearer {DEVICE_TOKEN}");
-    let device = [("authorization", bearer.as_str())];
-    let denied = request(&app, "GET", "/api/jobs", None, &device).await;
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-    let absent = request(&app, "GET", "/api/previews/missing.png", None, &[]).await;
-    assert_eq!(absent.status(), StatusCode::UNAUTHORIZED);
-    let forbidden = request(
-        &app,
-        "POST",
-        "/api/session",
-        Some(json!({"password":"test"})),
-        &[],
-    )
-    .await;
-    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    let bad = request(
-        &app,
-        "POST",
-        "/api/session",
-        Some(json!({"password":"wrong"})),
-        &[("origin", ORIGIN)],
-    )
-    .await;
-    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
-    let (cookie, csrf) = sign_in(&app).await;
-    let browser = [
-        ("cookie", cookie.as_str()),
-        ("x-csrf-token", csrf.as_str()),
-        ("origin", ORIGIN),
-    ];
-    assert_eq!(
-        request(&app, "GET", "/api/session", None, &browser)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &browser)
+        request(&app, "GET", "/api/printers", None, &[])
             .await
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let wrong_csrf = [
-        ("cookie", cookie.as_str()),
-        ("x-csrf-token", "wrong"),
-        ("origin", ORIGIN),
-    ];
     assert_eq!(
-        request(&app, "POST", "/api/previews", None, &wrong_csrf)
-            .await
-            .status(),
+        request(
+            &app,
+            "POST",
+            "/api/session",
+            Some(json!({"password":"test"})),
+            &[]
+        )
+        .await
+        .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/printers",
+            Some(json!({"name":"Desk"})),
+            &[("cookie", &cookie)]
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN
     );
-    let wrong_origin = [
+    let browser = [
         ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
         ("x-csrf-token", csrf.as_str()),
-        ("origin", "https://example.org"),
     ];
+    let result = request(
+        &app,
+        "POST",
+        "/api/printers",
+        Some(json!({"name":"Desk"})),
+        &browser,
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let printer = response_json(result).await;
+    let token = format!("Bearer {}", printer["token"].as_str().unwrap());
     assert_eq!(
-        request(&app, "DELETE", "/api/session", None, &wrong_origin)
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
+        request(
+            &app,
+            "GET",
+            "/api/printers",
+            None,
+            &[("authorization", &token)]
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/device/claim",
+            None,
+            &[("authorization", &token)]
+        )
+        .await
+        .status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/device/claim",
+            None,
+            &[("authorization", &token), ("x-warmpost-protocol", "2")]
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
     );
     assert_eq!(
         request(&app, "DELETE", "/api/session", None, &browser)
@@ -205,609 +207,320 @@ async fn checks_credential_separation_csrf_and_logout() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let repeat = request(&app, "DELETE", "/api/session", None, &browser).await;
+    assert_eq!(repeat.status(), StatusCode::NO_CONTENT);
+    assert!(
+        repeat.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
 }
 
 #[tokio::test]
-async fn renders_submits_reopens_and_replays_with_identical_pixels() {
+async fn invitation_grants_only_send_access_and_preview_stays_private() {
     let dir = TestDir::new();
-    let printer_id = dir.register_printer();
     let app = dir.router();
-    let (cookie, csrf) = sign_in(&app).await;
-    let browser = [
-        ("cookie", cookie.as_str()),
-        ("x-csrf-token", csrf.as_str()),
+    let (_, bob_cookie, bob_csrf) = dir.account("bob");
+    let (_, alice_cookie, alice_csrf) = dir.account("alice");
+    let bob = [
+        ("cookie", bob_cookie.as_str()),
         ("origin", ORIGIN),
+        ("x-csrf-token", bob_csrf.as_str()),
     ];
-    let bearer = format!("Bearer {DEVICE_TOKEN}");
-    let device = [("authorization", bearer.as_str())];
-    let draft = request(
-        &app,
-        "POST",
-        "/api/previews",
-        Some(preview_upload(render::Post {
-            text: "Première visite\n\nQué alegría.".into(),
-            name: "Jo".into(),
-            image: None,
-        })),
-        &browser,
+    let alice = [
+        ("cookie", alice_cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", alice_csrf.as_str()),
+    ];
+    let printer = response_json(
+        request(
+            &app,
+            "POST",
+            "/api/printers",
+            Some(json!({"name":"Bob's desk"})),
+            &bob,
+        )
+        .await,
     )
     .await;
-    assert_eq!(draft.status(), StatusCode::OK);
-    let id = response_json(draft).await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let preview = request(
-        &app,
-        "GET",
-        &format!("/api/previews/{id}.png"),
-        None,
-        &browser,
+    let printer_id = printer["id"].as_str().unwrap();
+    let path = format!("/api/printers/{printer_id}");
+    let invitation =
+        response_json(request(&app, "POST", &format!("{path}/invitations"), None, &bob).await)
+            .await;
+    let invite_path = format!("/api/invitations/{}", invitation["token"].as_str().unwrap());
+    assert_eq!(
+        request(&app, "GET", &invite_path, None, &[]).await.status(),
+        StatusCode::OK
+    );
+    assert!(
+        response_json(request(&app, "GET", "/api/connections", None, &alice).await)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        request(&app, "POST", &format!("{invite_path}/accept"), None, &alice)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "PATCH", &path, Some(json!({"name":"Stolen"})), &alice)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "DELETE", &path, None, &alice).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let preview = response_json(
+        request(
+            &app,
+            "POST",
+            "/api/previews",
+            Some(preview_upload(render::Post {
+                text: "Hello Bob".into(),
+                ..Default::default()
+            })),
+            &alice,
+        )
+        .await,
     )
     .await;
-    assert_eq!(preview.status(), StatusCode::OK);
-    let preview = image::load_from_memory(&body(preview).await)
-        .unwrap()
-        .into_luma8();
-    let job = json!({"preview_id": id, "printer_id": &printer_id});
-    let sent = request(&app, "POST", "/api/jobs", Some(job.clone()), &browser).await;
-    assert_eq!(response_json(sent).await["id"], id);
-    drop(app);
-    let app = dir.router();
-    let repeat = request(&app, "POST", "/api/jobs", Some(job.clone()), &browser).await;
-    assert_eq!(response_json(repeat).await["id"], id);
-
+    let preview_id = preview["id"].as_str().unwrap();
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            &format!("/api/previews/{preview_id}.png"),
+            None,
+            &bob
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let send = json!({"preview_id":preview_id,"printer_ids":[printer_id],"all":false,"idempotency_key":Uuid::new_v4().to_string()});
+    let response = request(&app, "POST", "/api/jobs", Some(send.clone()), &alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = response_json(response).await;
+    assert_eq!(
+        sent,
+        response_json(request(&app, "POST", "/api/jobs", Some(send), &alice).await).await
+    );
+    let token = format!("Bearer {}", printer["token"].as_str().unwrap());
+    let device = [
+        ("authorization", token.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
     let claim = request(&app, "POST", "/api/device/claim", None, &device).await;
     assert_eq!(claim.status(), StatusCode::OK);
-    assert_eq!(claim.headers()["x-delivery-id"], id);
-    assert_eq!(claim.headers()["x-delivery-state"], "queued");
-    assert_eq!(claim.headers()["x-raster-width"], "384");
-    assert_eq!(claim.headers()["x-raster-version"], "1");
-    assert_eq!(
-        claim.headers()["x-raster-height"],
-        preview.height().to_string()
-    );
+    let delivery = claim.headers()["x-delivery-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
     let digest = claim.headers()["x-raster-sha256"]
         .to_str()
         .unwrap()
         .to_owned();
-    let bytes = body(claim).await;
-    assert_eq!(hex::encode(Sha256::digest(&bytes)), digest);
-    assert_eq!(bytes.len(), preview.height() as usize * 48);
-    for (i, pixel) in preview.pixels().enumerate() {
-        assert_eq!(pixel.0[0] == 0, bytes[i / 8] & (0x80 >> (i % 8)) != 0);
-    }
-    let replay = request(&app, "POST", "/api/device/claim", None, &device).await;
-    assert_eq!(replay.headers()["x-delivery-id"], id);
-    assert_eq!(body(replay).await, bytes);
-    let cancel = request(
-        &app,
-        "POST",
-        &format!("/api/jobs/{id}/cancel"),
-        None,
-        &browser,
-    )
-    .await;
-    assert_eq!(cancel.status(), StatusCode::CONFLICT);
-
-    let path = format!("/api/device/jobs/{id}/report");
-    let wrong = json!({"sha256": "0".repeat(64), "state":"received"});
-    assert_eq!(
-        request(&app, "POST", &path, Some(wrong), &device)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
-    for state in ["received", "received", "attempting", "sent", "sent"] {
-        let payload = json!({"sha256": digest, "state": state});
-        assert_eq!(
-            request(&app, "POST", &path, Some(payload), &device)
-                .await
-                .status(),
-            StatusCode::NO_CONTENT
-        );
-    }
-    let repeat = request(&app, "POST", "/api/jobs", Some(job), &browser).await;
-    assert_eq!(response_json(repeat).await["state"], "sent");
-    assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &device)
-            .await
-            .status(),
-        StatusCode::NO_CONTENT
-    );
-}
-
-#[tokio::test]
-async fn rejects_invalid_packed_previews() {
-    let dir = TestDir::new();
-    let app = dir.router();
-    let (cookie, csrf) = sign_in(&app).await;
-    let browser = [
-        ("cookie", cookie.as_str()),
-        ("x-csrf-token", csrf.as_str()),
-        ("origin", ORIGIN),
-    ];
-    for upload in [
-        json!({"version": 2, "height": 1, "raster": STANDARD.encode([0; 48])}),
-        json!({"version": 1, "height": 0, "raster": ""}),
-        json!({"version": 1, "height": 1, "raster": STANDARD.encode([0; 47])}),
-        json!({"version": 1, "height": 1, "raster": "invalid!"}),
-    ] {
-        assert_eq!(
-            request(&app, "POST", "/api/previews", Some(upload), &browser)
-                .await
-                .status(),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-    }
-}
-
-fn text_raster() -> render::Raster {
-    render::render(render::Post {
-        text: "One note".to_owned(),
-        ..Default::default()
-    })
-    .unwrap()
-}
-
-fn queue(store: &Store, printer_id: &str, at: i64) -> String {
-    let id = store.create_preview(text_raster(), at).unwrap();
-    assert!(store.submit(&id, printer_id, at).unwrap().can_cancel);
-    id
-}
-
-#[test]
-fn delivery_transitions_expiry_and_retention_keep_old_attempts_closed() {
-    let dir = TestDir::new();
-    let printer_id = dir.register_printer();
-    let store = dir.store();
-    let at = 100;
-    let first = queue(&store, &printer_id, at);
-    let second = queue(&store, &printer_id, at + 1);
-    let claimed = store.claim(&printer_id, at + 2).unwrap().unwrap();
-    assert_eq!(claimed.id, first);
-    assert_eq!(claimed.state, "queued");
-    let digest = claimed.raster.sha256;
-    store
-        .report(&printer_id, &first, &digest, ReportState::Received, at + 3)
-        .unwrap();
-    assert_eq!(
-        store.claim(&printer_id, at + 3).unwrap().unwrap().state,
-        "received"
-    );
-    store
-        .report(&printer_id, &first, &digest, ReportState::Uncertain, at + 4)
-        .unwrap();
-    assert!(store.claim(&printer_id, at + 5).unwrap().is_none());
-    assert!(!store.resolve(&first).unwrap().can_resolve);
-    assert_eq!(
-        store.claim(&printer_id, at + 6).unwrap().unwrap().id,
-        second
-    );
-    let expired_at = at + store::DELIVERY_LIFETIME + 1;
-    assert_eq!(
-        store.claim(&printer_id, expired_at).unwrap().unwrap().id,
-        second
-    );
-    store
-        .report(
-            &printer_id,
-            &second,
-            &digest,
-            ReportState::Received,
-            expired_at,
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .report(
-                &printer_id,
-                &second,
-                &digest,
-                ReportState::Attempting,
-                expired_at
-            )
-            .unwrap_err()
-            .status,
-        StatusCode::CONFLICT,
-    );
-    store
-        .report(
-            &printer_id,
-            &second,
-            &digest,
-            ReportState::Expired,
-            expired_at,
-        )
-        .unwrap();
-    let later = expired_at + 8 * 24 * 3600;
-    store.cleanup(later).unwrap();
-    assert!(store.raster(&first, later).unwrap().is_none());
-    assert_eq!(
-        store.submit(&first, &printer_id, later).unwrap().state,
-        "uncertain"
-    );
-    store
-        .report(&printer_id, &first, &digest, ReportState::Uncertain, later)
-        .unwrap();
-    store
-        .report(&printer_id, &second, &digest, ReportState::Expired, later)
-        .unwrap();
-    assert!(store.claim(&printer_id, later).unwrap().is_none());
-
-    let cancelled = queue(&store, &printer_id, later);
-    assert!(store.cancel(&cancelled, later).unwrap());
-    assert!(store.cancel(&cancelled, later).unwrap());
-    assert!(store.claim(&printer_id, later).unwrap().is_none());
-    let unclaimed = queue(&store, &printer_id, later);
-    assert!(
-        store
-            .claim(&printer_id, later + store::DELIVERY_LIFETIME)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        store
-            .submit(&unclaimed, &printer_id, later + store::DELIVERY_LIFETIME)
-            .unwrap()
-            .state,
-        "expired"
-    );
-}
-
-#[test]
-fn claim_and_cancel_are_mutually_exclusive_under_concurrency() {
-    let dir = TestDir::new();
-    let printer_id = dir.register_printer();
-    let store = dir.store();
-    for time in 100..108 {
-        let id = queue(&store, &printer_id, time);
-        let (claim, cancel) = std::thread::scope(|scope| {
-            let claim = scope.spawn(|| store.claim(&printer_id, time).unwrap());
-            let cancel = scope.spawn(|| store.cancel(&id, time).unwrap());
-            (claim.join().unwrap(), cancel.join().unwrap())
-        });
-        assert_eq!(claim.is_none(), cancel);
-        if let Some(delivery) = claim {
-            assert_eq!(delivery.id, id);
-            store
-                .report(
-                    &printer_id,
-                    &id,
-                    &delivery.raster.sha256,
-                    ReportState::Failed,
-                    time,
-                )
-                .unwrap();
-        }
-    }
-}
-
-#[test]
-fn new_install_waits_for_printer_registration() {
-    let dir = TestDir::new();
-    let store = dir.store();
-    assert!(store.printers().unwrap().is_empty());
-    let draft = store.create_preview(text_raster(), 1).unwrap();
-    assert_eq!(
-        store.submit(&draft, "default", 1).unwrap_err().status,
-        StatusCode::NOT_FOUND
-    );
-    let receiver = dir.register_printer();
-    assert_eq!(
-        store.submit(&draft, &receiver, 2).unwrap().printer_id,
-        receiver
-    );
-    let fresh_with_environment_token =
-        Store::open(dir.0.join("other.sqlite3"), Some(DEVICE_TOKEN)).unwrap();
-    assert!(fresh_with_environment_token.printers().unwrap().is_empty());
-}
-
-#[test]
-fn migrates_existing_deliveries_sessions_and_receiver_once() {
-    let dir = TestDir::new();
-    let path = dir.0.join("test.sqlite3");
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE deliveries (
-            id TEXT PRIMARY KEY, created INTEGER NOT NULL, state TEXT NOT NULL,
-            claimed INTEGER DEFAULT 0, resolved INTEGER DEFAULT 0, received INTEGER DEFAULT 0,
-            attempted INTEGER DEFAULT 0, expires INTEGER, finished INTEGER,
-            height INTEGER NOT NULL, sha256 TEXT NOT NULL, raster BLOB
-         );
-         CREATE UNIQUE INDEX one_claimed_delivery ON deliveries(claimed)
-            WHERE claimed=1 AND state IN ('queued','received','attempting');
-         CREATE INDEX delivery_queue ON deliveries(state,created);
-         CREATE TABLE sessions(id BLOB PRIMARY KEY, expires INTEGER NOT NULL);
-         INSERT INTO sessions VALUES(zeroblob(32), 1000);
-         INSERT INTO deliveries VALUES('inflight',1,'attempting',1,0,1,1,1000,NULL,1,'ink',x'01');
-         INSERT INTO deliveries VALUES('tombstone',2,'sent',1,0,1,1,1000,3,1,'ink',NULL);
-         INSERT INTO deliveries VALUES('draft',3,'draft',0,0,0,0,NULL,NULL,1,'ink',x'01');",
-        )
-        .unwrap();
-    drop(connection);
-    assert!(Store::open(path.clone(), None).is_err());
-    assert!(Store::open(path.clone(), Some("short")).is_err());
-    let store = Store::open(path, Some(DEVICE_TOKEN)).unwrap();
-    assert!(store.has_session(&[0; 32], 10).unwrap());
-    let jobs = store.recent(10).unwrap();
-    assert_eq!(jobs.len(), 2);
-    assert!(jobs.iter().all(|job| job.printer_id == "default"));
-    assert_eq!(store.device_printer(DEVICE_TOKEN, 10).unwrap(), "default");
-    let replay = store.claim("default", 10).unwrap().unwrap();
-    assert_eq!(
-        (replay.id.as_str(), replay.state.as_str()),
-        ("inflight", "attempting")
-    );
-    assert_eq!(replay.raster.bytes, [1]);
-    assert!(store.raster("tombstone", 10).unwrap().is_none());
-    let other = store.create_printer("Kitchen", &[3; 32]).unwrap();
-    store.submit("draft", &other.id, 10).unwrap();
-    assert_eq!(store.claim(&other.id, 10).unwrap().unwrap().id, "draft");
-    store
-        .report("default", "inflight", "ink", ReportState::Sent, 11)
-        .unwrap();
-    store
-        .rotate_printer("default", &Sha256::digest("rotated-token").into())
-        .unwrap();
-    drop(store);
-    let reopened = dir.store();
-    assert_eq!(reopened.printers().unwrap().len(), 2);
-    assert_eq!(
-        reopened
-            .device_printer(DEVICE_TOKEN, 12)
-            .unwrap_err()
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        reopened.device_printer("rotated-token", 12).unwrap(),
-        "default"
-    );
-    assert_eq!(reopened.claim(&other.id, 12).unwrap().unwrap().id, "draft");
-}
-
-#[test]
-fn queue_capacity_and_uncertainty_are_per_printer() {
-    let dir = TestDir::new();
-    let printer_id = dir.register_printer();
-    let store = dir.store();
-    let other = store.create_printer("Garden", &[7; 32]).unwrap();
-    for at in 1..=20 {
-        queue(&store, &printer_id, at);
-    }
-    let draft = store.create_preview(text_raster(), 21).unwrap();
-    assert_eq!(
-        store.submit(&draft, &printer_id, 21).unwrap_err().status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    store.submit(&draft, &other.id, 21).unwrap();
-    let active = store.claim(&printer_id, 22).unwrap().unwrap();
-    store
-        .report(
-            &printer_id,
-            &active.id,
-            &active.raster.sha256,
-            ReportState::Received,
-            22,
-        )
-        .unwrap();
-    store
-        .report(
-            &printer_id,
-            &active.id,
-            &active.raster.sha256,
-            ReportState::Uncertain,
-            22,
-        )
-        .unwrap();
-    assert!(store.claim(&printer_id, 23).unwrap().is_none());
-    let independent = store.claim(&other.id, 23).unwrap().unwrap();
-    assert_eq!(independent.id, draft);
-    assert_eq!(
-        store
-            .report(
-                &printer_id,
-                &draft,
-                &independent.raster.sha256,
-                ReportState::Failed,
-                24
-            )
-            .unwrap_err()
-            .status,
-        StatusCode::NOT_FOUND
-    );
-    store.resolve(&active.id).unwrap();
-    assert_ne!(store.claim(&printer_id, 25).unwrap().unwrap().id, active.id);
-}
-
-#[test]
-fn competing_sends_bind_a_preview_to_one_printer() {
-    let dir = TestDir::new();
-    let printer_id = dir.register_printer();
-    let store = dir.store();
-    let other = store.create_printer("Hall", &[7; 32]).unwrap();
-    let draft = store.create_preview(text_raster(), 1).unwrap();
-    let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| store.submit(&draft, &printer_id, 2));
-        let b = scope.spawn(|| store.submit(&draft, &other.id, 2));
-        (a.join().unwrap(), b.join().unwrap())
-    });
-    let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
-    assert_eq!(loser.unwrap_err().status, StatusCode::CONFLICT);
-    let job = winner.unwrap();
-    assert_eq!(store.submit(&draft, &job.printer_id, 3).unwrap().id, draft);
-    let jobs = store.recent(3).unwrap();
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].printer_id, job.printer_id);
-}
-
-#[tokio::test]
-async fn manages_receiver_tokens_and_finishes_disabled_printer_claims() {
-    let dir = TestDir::new();
-    dir.register_printer();
-    let app = dir.router();
-    let (cookie, csrf) = sign_in(&app).await;
-    let browser = [
-        ("cookie", cookie.as_str()),
-        ("x-csrf-token", csrf.as_str()),
-        ("origin", ORIGIN),
-    ];
-    let create = || Some(json!({"name":"  Kitchen  "}));
-    assert_eq!(
-        request(&app, "POST", "/api/printers", create(), &browser[..1])
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let printer =
-        response_json(request(&app, "POST", "/api/printers", create(), &browser).await).await;
-    assert_eq!(printer["name"], "Kitchen");
-    let id = printer["id"].as_str().unwrap();
-    let path = format!("/api/printers/{id}");
-    let auth_header = format!("Bearer {}", printer["token"].as_str().unwrap());
-    let device = [("authorization", auth_header.as_str())];
-    assert_eq!(
-        request(&app, "GET", "/api/printers", None, &device)
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-
-    let store = dir.store();
-    let timestamp = now();
-    let draft = store.create_preview(text_raster(), timestamp).unwrap();
-    assert_eq!(
-        request(
-            &app,
-            "POST",
-            "/api/jobs",
-            Some(json!({"preview_id":draft})),
-            &browser
-        )
-        .await
-        .status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
-    let job = response_json(
-        request(
-            &app,
-            "POST",
-            "/api/jobs",
-            Some(json!({"preview_id":draft,"printer_id":id})),
-            &browser,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(job["printer_id"], id);
-    assert_eq!(job["printer_name"], "Kitchen");
-    let claim = request(&app, "POST", "/api/device/claim", None, &device).await;
-    assert_eq!(claim.headers()["x-delivery-id"], draft);
-    let digest = claim.headers()["x-raster-sha256"].to_str().unwrap();
-    let next = store.create_preview(text_raster(), timestamp).unwrap();
-    store.submit(&next, id, timestamp).unwrap();
-    let status = response_json(
-        request(
-            &app,
-            "PATCH",
-            &path,
-            Some(json!({"enabled":false,"name":"Pantry"})),
-            &browser,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(status["enabled"], false);
-    assert_eq!(status["name"], "Pantry");
-    assert!(status["last_contact"].is_i64());
-    assert!(status.get("token").is_none());
-    let unsent = store.create_preview(text_raster(), timestamp).unwrap();
-    assert_eq!(
-        store.submit(&unsent, id, timestamp).unwrap_err().status,
-        StatusCode::CONFLICT
-    );
-    let rotated = response_json(
-        request(
-            &app,
-            "POST",
-            &format!("{path}/rotate"),
-            Some(json!({})),
-            &browser,
-        )
-        .await,
-    )
-    .await;
-    assert_ne!(rotated["token"], printer["token"]);
-    assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &device)
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let new_header = format!("Bearer {}", rotated["token"].as_str().unwrap());
-    let new_device = [("authorization", new_header.as_str())];
-    assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &new_device)
-            .await
-            .headers()["x-delivery-id"],
-        draft
-    );
-    let report_path = format!("/api/device/jobs/{draft}/report");
-    let failed = json!({"state":"failed","sha256":digest});
-    let legacy = format!("Bearer {DEVICE_TOKEN}");
+    let report_path = format!("/api/device/jobs/{delivery}/report");
     assert_eq!(
         request(
             &app,
             "POST",
             &report_path,
-            Some(failed.clone()),
-            &[("authorization", &legacy)]
+            Some(json!({"sha256":digest,"state":"received"})),
+            &device
         )
         .await
         .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        request(&app, "POST", &report_path, Some(failed), &new_device)
-            .await
-            .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &new_device)
-            .await
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    let settings = json!({"timezone":"Europe/Amsterdam","windows":[],"paused":true,"per_sender_limit":null,"total_limit":null});
     assert_eq!(
         request(
             &app,
-            "PATCH",
-            &path,
-            Some(json!({"enabled":true})),
-            &browser
+            "PUT",
+            &format!("{path}/settings"),
+            Some(settings),
+            &bob
         )
         .await
         .status(),
         StatusCode::OK
     );
+    let denial = request(
+        &app,
+        "POST",
+        &report_path,
+        Some(json!({"sha256":digest,"state":"attempting"})),
+        &device,
+    )
+    .await;
+    assert_eq!(denial.status(), StatusCode::CONFLICT);
+    assert_eq!(denial.headers()["x-warmpost-decision"], "deferred");
+    let generic_error = request(
+        &app,
+        "POST",
+        &report_path,
+        Some(json!({"sha256":"bad","state":"attempting"})),
+        &device,
+    )
+    .await;
+    assert!(!generic_error.headers().contains_key("x-warmpost-decision"));
+}
+
+#[tokio::test]
+async fn only_first_print_authorisation_permits_output_and_missing_status_is_scoped() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    let (owner, cookie, csrf) = dir.account("owner");
+    let browser = [
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", csrf.as_str()),
+    ];
+    let printer = response_json(
+        request(
+            &app,
+            "POST",
+            "/api/printers",
+            Some(json!({"name":"Desk"})),
+            &browser,
+        )
+        .await,
+    )
+    .await;
+    let token = format!("Bearer {}", printer["token"].as_str().unwrap());
+    let device = [
+        ("authorization", token.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
+    let raster = render::render(render::Post {
+        text: "Once".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let digest = raster.sha256.clone();
+    let preview = dir.store().create_preview(&owner, raster, now()).unwrap();
+    let submission = dir
+        .store()
+        .submit(
+            &owner,
+            &preview,
+            &[printer["id"].as_str().unwrap().to_owned()],
+            false,
+            "one-shot-fixture",
+            now(),
+        )
+        .unwrap();
+    let id = &submission.deliveries[0].id;
     assert_eq!(
-        request(&app, "POST", "/api/device/claim", None, &new_device)
+        request(&app, "POST", "/api/device/claim", None, &device)
             .await
-            .headers()["x-delivery-id"],
-        next
+            .status(),
+        StatusCode::OK
     );
-    let printers = response_json(request(&app, "GET", "/api/printers", None, &browser).await).await;
-    assert_eq!(printers.as_array().unwrap().len(), 2);
-    assert!(
-        printers
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|p| p.get("token").is_none() && p.get("token_digest").is_none())
+    let path = format!("/api/device/jobs/{id}/report");
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &path,
+            Some(json!({"sha256":digest,"state":"received"})),
+            &device
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
     );
+    let first = request(
+        &app,
+        "POST",
+        &path,
+        Some(json!({"sha256":digest,"state":"attempting"})),
+        &device,
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    assert_eq!(first.headers()["x-warmpost-decision"], "authorised");
+    let retry = request(
+        &app,
+        "POST",
+        &path,
+        Some(json!({"sha256":digest,"state":"attempting"})),
+        &device,
+    )
+    .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    assert!(!retry.headers().contains_key("x-warmpost-decision"));
+    let missing = format!("/api/device/jobs/{}/status", Uuid::new_v4());
+    let response = request(
+        &app,
+        "POST",
+        &missing,
+        Some(json!({"sha256":digest})),
+        &device,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["x-warmpost-decision"], "unrelated");
+    let unauthorised = request(&app, "POST", &missing, Some(json!({"sha256":digest})), &[]).await;
+    assert_eq!(unauthorised.status(), StatusCode::UNAUTHORIZED);
+    assert!(!unauthorised.headers().contains_key("x-warmpost-decision"));
+    let wrong_digest = request(
+        &app,
+        "POST",
+        &format!("/api/device/jobs/{id}/status"),
+        Some(json!({"sha256":"wrong"})),
+        &device,
+    )
+    .await;
+    assert!(!wrong_digest.headers().contains_key("x-warmpost-decision"));
+}
+
+#[tokio::test]
+async fn a_failed_callback_does_not_clear_a_newer_sign_in_cookie() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    let response = request(
+        &app,
+        "GET",
+        "/api/auth/callback?state=stale&code=old",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+}
+
+#[tokio::test]
+async fn preview_rejects_invalid_protocol_and_raster() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    let (_, cookie, csrf) = dir.account("alice");
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", csrf.as_str()),
+    ];
+    for payload in [
+        json!({"version":255,"height":1,"raster":"AA=="}),
+        json!({"version":render::VERSION,"height":1,"raster":"invalid"}),
+        json!({"version":render::VERSION,"height":1,"raster":"AA=="}),
+    ] {
+        assert_eq!(
+            request(&app, "POST", "/api/previews", Some(payload), &headers)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 }
 
 fn raster_from_image(format: ImageFormat, image: DynamicImage) -> render::Raster {

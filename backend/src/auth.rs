@@ -1,11 +1,9 @@
 use std::{
     collections::VecDeque,
-    io::{self, Read},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
@@ -20,19 +18,20 @@ pub const SESSION_SECONDS: i64 = 12 * 3600;
 
 pub struct Auth {
     pub origin: HeaderValue,
-    pub password_hash: String,
     key: [u8; 32],
 }
 
 #[derive(Serialize)]
 pub struct Session {
     pub csrf_token: String,
+    pub account_id: String,
+    pub account_name: String,
     #[serde(skip)]
     pub key: [u8; 32],
 }
 
 impl Auth {
-    pub fn new(origin: &str, password_hash: String, session_secret: &str) -> anyhow::Result<Self> {
+    pub fn new(origin: &str, session_secret: &str) -> anyhow::Result<Self> {
         let uri: Uri = origin.parse()?;
         let is_loopback = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
         let authority = uri
@@ -44,22 +43,12 @@ impl Auth {
                 && !authority.as_str().contains('@'),
             "WARMPOST_ORIGIN must be an HTTPS browser origin without a path or trailing slash (HTTP allowed for localhost)"
         );
-        let hash = PasswordHash::new(&password_hash)
-            .map_err(|_| anyhow::anyhow!("invalid WARMPOST_PASSWORD_HASH"))?;
-        anyhow::ensure!(
-            hash.algorithm.as_str() == "argon2id"
-                && hash.salt.is_some()
-                && hash.hash.is_some()
-                && argon2::Params::try_from(&hash).is_ok(),
-            "WARMPOST_PASSWORD_HASH must contain an Argon2id PHC hash"
-        );
         let mut key = [0; 32];
         hex::decode_to_slice(session_secret, &mut key).map_err(|_| {
             anyhow::anyhow!("WARMPOST_SESSION_SECRET must contain 64 hexadecimal digits")
         })?;
         Ok(Self {
             origin: origin.parse()?,
-            password_hash,
             key,
         })
     }
@@ -92,13 +81,7 @@ impl Auth {
     }
 
     pub fn read_session(&self, headers: &HeaderMap) -> Result<Session> {
-        let token = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|cookies| cookies.split(';'))
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .find_map(|(name, token)| (name == COOKIE).then_some(token))
+        let token = cookie_value(headers, COOKIE)
             .ok_or_else(|| ApiError::unauthorised("Sign in to continue."))?;
         let mut bytes = [0; 32];
         hex::decode_to_slice(token, &mut bytes)
@@ -123,6 +106,8 @@ impl Auth {
         Session {
             key: self.mac(b"session", token),
             csrf_token: hex::encode(self.mac(b"csrf", token)),
+            account_id: String::new(),
+            account_name: String::new(),
         }
     }
 
@@ -140,30 +125,14 @@ pub fn expired_cookie() -> HeaderValue {
     )
 }
 
-pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
-    password.len() <= 1024
-        && PasswordHash::new(encoded_hash).is_ok_and(|hash| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &hash)
-                .is_ok()
-        })
-}
-
-pub fn hash_password() -> anyhow::Result<()> {
-    let mut password = String::new();
-    io::stdin().take(1027).read_to_string(&mut password)?;
-    let password = password.strip_suffix('\n').unwrap_or(&password);
-    let password = password.strip_suffix('\r').unwrap_or(password);
-    anyhow::ensure!(
-        (1..=1024).contains(&password.len()),
-        "Enter a password of 1 to 1024 bytes."
-    );
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| anyhow::anyhow!("could not hash password"))?;
-    println!("{hash}");
-    Ok(())
+pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find_map(|(name, value)| (name == cookie_name).then_some(value))
 }
 
 pub struct RateLimit {
