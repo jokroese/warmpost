@@ -495,8 +495,12 @@ async fn a_failed_callback_does_not_clear_a_newer_sign_in_cookie() {
         &[],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/?signin_error=unavailable"
+    );
 }
 
 #[tokio::test]
@@ -654,4 +658,43 @@ fn render_jpeg_exif_rotates_before_layout_and_rejects_invalid_inputs() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn sign_in_errors_return_to_the_app_without_exposing_provider_details() {
+    for (error, reason) in [
+        (ApiError::forbidden("private error"), "verify-email"),
+        (ApiError::unauthorised("private error"), "retry"),
+        (
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "private error"),
+            "rate-limit",
+        ),
+        (
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "private error"),
+            "unavailable",
+        ),
+    ] {
+        let response = sign_in_error(error);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/?signin_error={reason}")
+        );
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+}
+
+#[tokio::test]
+async fn account_entry_routes_return_to_the_app_when_sign_in_is_unavailable() {
+    let dir = TestDir::new();
+    let app = dir.router();
+    for path in ["/api/auth/login", "/api/auth/signup", "/api/auth/account"] {
+        let response = request(&app, "GET", path, None, &[]).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/?signin_error=unavailable"
+        );
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
 }

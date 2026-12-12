@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import PrinterSharing from "./PrinterSharing.svelte";
+  import AccountEntry from "./AccountEntry.svelte";
 
   type Screen = "connecting" | "unavailable" | "signed-out" | "signed-in";
   type Session = { csrf_token: string; account_id: string; account_name: string };
@@ -51,6 +52,7 @@
 
   let screen: Screen = "connecting";
   let accountName = "";
+  let signInError = "";
   let inviteToken = "";
   let invitation: InvitationPreview | null = null;
   let inviteError = "";
@@ -100,6 +102,13 @@
   $: missingSelectedIds = selectedPrinterIds.filter(id => !destinations.some(printer => printer.id === id));
   $: hasAudience = allConnections ? connections.length > 0 : selectedPrinterIds.length > 0 && missingSelectedIds.length === 0;
   $: loginUrl = "/api/auth/login" + (inviteToken ? "?invite=" + encodeURIComponent(inviteToken) : "");
+
+  function rememberInvitation() {
+    try {
+      if (inviteToken) sessionStorage.setItem("warmpost-signin-invitation", JSON.stringify({ token: inviteToken, saved: Date.now() }));
+      else sessionStorage.removeItem("warmpost-signin-invitation");
+    } catch { /* Signing in still works when browser storage is unavailable. */ }
+  }
 
   function errorMessage(failure: unknown) {
     return failure instanceof Error ? failure.message : "Something went wrong. Please try again.";
@@ -173,6 +182,8 @@
     const session: Session = await response.json();
     csrfToken = session.csrf_token;
     accountName = session.account_name;
+    signInError = "";
+    try { sessionStorage.removeItem("warmpost-signin-invitation"); } catch { /* Optional retry context. */ }
     screen = "signed-in";
     await Promise.all([refreshJobs(), refreshPrinters(), refreshConnections()]);
   }
@@ -499,7 +510,16 @@
 
   onMount(() => {
     renderer = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
-    inviteToken = new URL(window.location.href).searchParams.get("invite") ?? "";
+    const params = new URL(window.location.href).searchParams;
+    signInError = params.get("signin_error") ?? "";
+    inviteToken = params.get("invite") ?? "";
+    if (signInError && !inviteToken) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem("warmpost-signin-invitation") ?? "null");
+        if (saved && /^[a-f0-9]{64}$/.test(saved.token) && Date.now() - saved.saved < 24 * 60 * 60 * 1000) inviteToken = saved.token;
+      } catch { /* Invalid or unavailable retry context is ignored. */ }
+    }
+    if (signInError) window.history.replaceState(null, "", "/");
     if (inviteToken) {
       // Invitation credentials stay within this origin; the page never requests an offsite QR image.
       window.history.replaceState(null, "", "/?invite=" + encodeURIComponent(inviteToken));
@@ -552,9 +572,7 @@
   {:else if screen === "unavailable"}
     <button type="button" onclick={connect}>Try again</button>
   {:else if screen === "signed-out"}
-    <section class="sign-in">
-      <a class="button-link" href={loginUrl}>Sign in to Warmpost</a>
-    </section>
+    <AccountEntry {loginUrl} {signInError} {rememberInvitation} />
   {:else}
     <div class="workspace">
       <section aria-labelledby="compose-title">

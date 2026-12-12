@@ -209,6 +209,8 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/session", get(current_session).delete(logout))
         .route("/api/auth/login", get(login))
         .route("/api/auth/callback", get(login_callback))
+        .route("/api/auth/signup", get(signup))
+        .route("/api/auth/account", get(account_settings))
         .route("/api/connections", get(connections))
         .route("/api/invitations/{token}", get(inspect_invitation))
         .route("/api/invitations/{token}/accept", post(accept_invitation))
@@ -376,7 +378,14 @@ async fn authenticate(app: &App, headers: &HeaderMap, mutation: bool) -> Result<
     Ok(session)
 }
 
-async fn login(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Result<Response> {
+async fn login(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Response {
+    match begin_login(app, query) {
+        Ok(response) => response,
+        Err(error) => sign_in_error(error),
+    }
+}
+
+fn begin_login(app: Arc<App>, query: LoginQuery) -> Result<Response> {
     app.login_rate
         .check("Too many sign-in requests. Try again shortly.")?;
     let provider = app
@@ -392,6 +401,34 @@ async fn login(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> 
     Ok(response)
 }
 
+fn sign_in_error(error: ApiError) -> Response {
+    let reason = match error.status {
+        StatusCode::FORBIDDEN => "verify-email",
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        StatusCode::TOO_MANY_REQUESTS => "rate-limit",
+        _ => "retry",
+    };
+    Redirect::to(&format!("/?signin_error={reason}")).into_response()
+}
+
+async fn signup(State(app): State<Arc<App>>) -> Response {
+    account_page(app, true)
+}
+
+async fn account_settings(State(app): State<Arc<App>>) -> Response {
+    account_page(app, false)
+}
+
+fn account_page(app: Arc<App>, signup: bool) -> Response {
+    match &app.oidc {
+        Some(provider) => Redirect::to(&provider.account_page(signup)).into_response(),
+        None => sign_in_error(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is unavailable.",
+        )),
+    }
+}
+
 async fn login_callback(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -405,7 +442,7 @@ async fn login_callback(
             response
         }
         // A stale callback must not clear a newer browser-bound sign-in transaction.
-        Err(error) => error.into_response(),
+        Err(error) => sign_in_error(error),
     }
 }
 

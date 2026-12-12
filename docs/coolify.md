@@ -14,6 +14,14 @@ The existing identity service is `https://id.jobi.is`. Its public discovery adve
 
 The Service trusts forwarded proxy headers and has no published host port: keep it accessible through Coolify's proxy only. Existing Service definitions do not automatically follow changes to this repository; update saved Source Compose deliberately. Back up Pocket ID's data and encryption key together. [Coolify Services](https://coolify.io/docs/services/)
 
+## Account onboarding
+
+For a Warmpost-only identity service, set Pocket ID’s application name to **Warmpost**, enable open signup, require email verification and enable email login codes. These are provider settings; deploying Warmpost does not change them. Pocket ID v3 excludes administrators from emailed login codes unless **Include admins** is enabled.
+
+Warmpost provides separate **Sign in** and **Create an account** actions. Account creation opens Pocket ID’s `/signup` page in a new tab, keeping Warmpost and any printer invitation available. Pocket ID v3 finishes passkey setup at `/settings/account`; users return to the original tab and choose **Continue to Warmpost**. Do not append an app return URL to signup: Pocket ID v3 does not support resuming an OIDC request from that page.
+
+Failed sign-ins return to Warmpost with retry or email-verification guidance. The original tab retains its invitation for retries in session storage for up to 24 hours, when storage is available. A successful OIDC callback carries the invitation through the server’s browser-bound transaction. Account creation and sign-in never accept a printer invitation automatically.
+
 ## Warmpost application
 
 | Coolify setting | Value |

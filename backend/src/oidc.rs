@@ -131,6 +131,14 @@ impl Oidc {
         })
     }
 
+    pub fn account_page(&self, signup: bool) -> String {
+        let page = if signup { "signup" } else { "settings/account" };
+        format!(
+            "{}/{page}",
+            self.settings.issuer.as_str().trim_end_matches('/')
+        )
+    }
+
     fn client(&self) -> Arc<ProviderClient> {
         self.client.read().expect("OIDC client lock").clone()
     }
@@ -237,7 +245,7 @@ impl Oidc {
                 .is_some_and(|email| !email.as_str().trim().is_empty())
         {
             return Err(ApiError::forbidden(
-                "Verify your email address in Pocket ID, then sign in again.",
+                "Verify your Warmpost account’s email address, then sign in again.",
             ));
         }
         let access_token = token_response.access_token();
@@ -560,6 +568,11 @@ mod tests {
         let oidc = Oidc::new(APP_ORIGIN, &issuer, "warmpost", CLIENT_SECRET)
             .await
             .unwrap();
+        assert_eq!(oidc.account_page(true), format!("{issuer}/signup"));
+        assert_eq!(
+            oidc.account_page(false),
+            format!("{issuer}/settings/account")
+        );
         signing_changed.store(true, Ordering::Relaxed);
         let begin = || {
             let (url, cookie) = oidc.begin(Some("invitation".into())).unwrap();
