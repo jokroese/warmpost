@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import PrinterSharing from "./PrinterSharing.svelte";
-  import AccountEntry from "./AccountEntry.svelte";
+  import AccountEntry, { authClient, pendingCodeKey } from "./AccountEntry.svelte";
 
-  type Screen = "connecting" | "unavailable" | "signed-out" | "signed-in";
+  type Screen = "connecting" | "unavailable" | "signed-out" | "needs-name" | "signed-in";
   type Session = { csrf_token: string; account_id: string; account_name: string };
   type InvitationPreview = { printer_name: string; owner_name: string; expires: number };
   type Submission = { preview_id: string; printer_ids: string[]; all: boolean; idempotency_key: string };
@@ -52,15 +52,20 @@
 
   let screen: Screen = "connecting";
   let accountName = "";
-  let signInError = "";
+  const sessionEnded = "Your session ended. Sign in again to continue.";
   let inviteToken = "";
   let invitation: InvitationPreview | null = null;
+  let invitationHeading: HTMLHeadingElement;
   let inviteError = "";
+  let inviteCanRetry = false;
+  let inviteLoading = false;
   let inviteAccepted = false;
   let invitationBusy = false;
   let csrfToken = "";
+  let nextSessionRefresh = 0;
   let text = "";
   let name = "";
+  let composeHeading: HTMLHeadingElement;
   let image: string | null = null;
   let imageName = "";
   let imageInput: HTMLInputElement;
@@ -101,14 +106,6 @@
   $: destinations = [...connections, ...enabledPrinters.filter(printer => !connections.some(connection => connection.id === printer.id))];
   $: missingSelectedIds = selectedPrinterIds.filter(id => !destinations.some(printer => printer.id === id));
   $: hasAudience = allConnections ? connections.length > 0 : selectedPrinterIds.length > 0 && missingSelectedIds.length === 0;
-  $: loginUrl = "/api/auth/login" + (inviteToken ? "?invite=" + encodeURIComponent(inviteToken) : "");
-
-  function rememberInvitation() {
-    try {
-      if (inviteToken) sessionStorage.setItem("warmpost-signin-invitation", JSON.stringify({ token: inviteToken, saved: Date.now() }));
-      else sessionStorage.removeItem("warmpost-signin-invitation");
-    } catch { /* Signing in still works when browser storage is unavailable. */ }
-  }
 
   function errorMessage(failure: unknown) {
     return failure instanceof Error ? failure.message : "Something went wrong. Please try again.";
@@ -125,9 +122,8 @@
     if (response.ok) return response;
 
     if (response.status === 401 && authenticated && token && token === csrfToken) {
-      endSession();
-      error = "Your session ended. Sign in again to continue.";
-      throw new ApiError(401, error);
+      expireSession();
+      throw new ApiError(401, sessionEnded);
     }
 
     const body = await response.json().catch(() => ({}));
@@ -178,13 +174,22 @@
     }
   }
 
-  async function startSession(response: Response) {
+  async function startSession(response: Response, moveFocus: boolean) {
     const session: Session = await response.json();
     csrfToken = session.csrf_token;
     accountName = session.account_name;
-    signInError = "";
-    try { sessionStorage.removeItem("warmpost-signin-invitation"); sessionStorage.removeItem("warmpost-account-setup"); } catch { /* Optional retry context. */ }
+    try { sessionStorage.removeItem(pendingCodeKey); } catch { /* The form also works without browser storage. */ }
+    if (!accountName.trim()) {
+      screen = "needs-name";
+      return;
+    }
+
     screen = "signed-in";
+    if (moveFocus) {
+      await tick();
+      if (inviteToken && !inviteError) invitationHeading?.focus();
+      else composeHeading?.focus();
+    }
     await Promise.all([refreshJobs(), refreshPrinters(), refreshConnections()]);
   }
 
@@ -218,19 +223,36 @@
     screen = "signed-out";
   }
 
-  async function connect() {
+  function expireSession() {
+    endSession();
+    error = sessionEnded;
+  }
+
+  async function refreshAuthSession() {
+    nextSessionRefresh = Date.now() + 5 * 60 * 1_000;
+    await authClient.getSession({ fetchOptions: { timeout: 10_000 } }).catch(() => undefined);
+  }
+
+  async function connect(moveFocus = false) {
     screen = "connecting";
     error = "";
     try {
-      await startSession(await api("/session", {}, false));
+      await refreshAuthSession();
+      await startSession(await api("/session", {}, false), moveFocus);
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) {
+        csrfToken = "";
         screen = "signed-out";
+        if (moveFocus) error = sessionEnded;
       } else {
         screen = "unavailable";
-        error = errorMessage(failure);
+        error = "Couldn’t check your sign-in. Try again.";
       }
     }
+  }
+
+  function finishSignIn() {
+    void connect(true);
   }
 
   async function run(action: () => Promise<void>) {
@@ -262,12 +284,24 @@
   }
 
   async function loadInvitation() {
-    if (!inviteToken) return;
+    if (!inviteToken || inviteLoading) return;
+    if (!/^[a-f0-9]{64}$/.test(inviteToken)) {
+      inviteError = "This invitation is invalid.";
+      return;
+    }
+
+    inviteLoading = true;
+    inviteError = "";
+    inviteCanRetry = false;
     try {
       const response = await api(`/invitations/${encodeURIComponent(inviteToken)}`, {}, false);
       invitation = await response.json();
-      inviteError = "";
-    } catch (failure) { inviteError = errorMessage(failure); }
+    } catch (failure) {
+      inviteCanRetry = !(failure instanceof ApiError) || failure.status >= 500 || failure.status === 429;
+      inviteError = inviteCanRetry ? "Couldn’t load the invitation. Try again." : errorMessage(failure);
+    } finally {
+      inviteLoading = false;
+    }
   }
 
   function acceptInvitation() {
@@ -276,8 +310,12 @@
       try {
         await api(`/invitations/${encodeURIComponent(inviteToken)}/accept`, { method: "POST", body: "{}" });
         inviteAccepted = true;
-        window.history.replaceState(null, "", "/");
+        const pageUrl = new URL(window.location.href);
+        pageUrl.searchParams.delete("invite");
+        window.history.replaceState(window.history.state, "", pageUrl);
         inviteToken = "";
+        await tick();
+        composeHeading?.focus();
         await refreshConnections();
         notice = "Connected. You can now send posts to this printer.";
       } finally { invitationBusy = false; }
@@ -292,7 +330,13 @@
 
   function signOut() {
     return run(async () => {
-      await api("/session", { method: "DELETE" });
+      try {
+        const { error: signOutError } = await authClient.signOut();
+        if (signOutError && signOutError.status !== 401) throw new Error();
+      } catch {
+        throw new Error("Couldn’t sign out. Try again.");
+      }
+
       endSession();
     });
   }
@@ -510,24 +554,29 @@
 
   onMount(() => {
     renderer = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
-    const params = new URL(window.location.href).searchParams;
-    signInError = params.get("signin_error") ?? "";
-    inviteToken = params.get("invite") ?? "";
-    if (!inviteToken) {
-      try {
+    const pageUrl = new URL(window.location.href);
+    inviteToken = pageUrl.searchParams.get("invite") ?? "";
+    try {
+      if (!pageUrl.searchParams.has("invite")) {
         const saved = JSON.parse(sessionStorage.getItem("warmpost-signin-invitation") ?? "null");
         if (saved && /^[a-f0-9]{64}$/.test(saved.token) && Date.now() - saved.saved < 24 * 60 * 60 * 1000) inviteToken = saved.token;
-      } catch { /* Invalid or unavailable retry context is ignored. */ }
+      }
+      sessionStorage.removeItem("warmpost-signin-invitation");
+      sessionStorage.removeItem("warmpost-account-setup");
+    } catch { /* Invalid or unavailable retry context is ignored. */ }
+    pageUrl.searchParams.delete("signin_error");
+    if (inviteToken) pageUrl.searchParams.set("invite", inviteToken);
+    if (pageUrl.href !== window.location.href) {
+      window.history.replaceState(window.history.state, "", pageUrl);
     }
-    if (signInError) window.history.replaceState(null, "", "/");
-    if (inviteToken) {
-      // Invitation credentials stay within this origin; the page never requests an offsite QR image.
-      window.history.replaceState(null, "", "/?invite=" + encodeURIComponent(inviteToken));
-      void loadInvitation();
-    }
+    if (inviteToken) void loadInvitation();
     void connect();
     const timer = setInterval(() => {
-      if (screen !== "signed-in" || busy) return;
+      if (busy) return;
+      if ((screen === "signed-in" || screen === "needs-name") && !document.hidden && Date.now() >= nextSessionRefresh) {
+        void refreshAuthSession();
+      }
+      if (screen !== "signed-in") return;
       if (!jobsRefreshing) void refreshJobs();
       if (!printersRefreshing) { void refreshPrinters(); void refreshConnections(); }
     }, 3000);
@@ -556,13 +605,16 @@
 
   {#if inviteToken || inviteAccepted}
     <section class="invitation" aria-labelledby="invitation-title">
-      <h2 id="invitation-title">Printer invitation</h2>
-      {#if inviteError}<p role="alert">{inviteError}</p>
+      <h2 id="invitation-title" tabindex="-1" bind:this={invitationHeading}>Printer invitation</h2>
+      {#if inviteError}
+        <p role="alert">{inviteError}</p>
+        {#if inviteCanRetry}<button type="button" onclick={loadInvitation}>Retry invitation</button>{/if}
       {:else if invitation}
         <p><strong>{invitation.owner_name}</strong> invited you to send posts to <strong>{invitation.printer_name}</strong>.</p>
         {#if inviteAccepted}<p>Invitation accepted.</p>
         {:else if screen === "signed-in"}<button type="button" disabled={busy || invitationBusy} onclick={acceptInvitation}>Accept invitation</button>
-        {:else}<p>Sign in or create an account, then choose whether to accept.</p>{/if}
+        {:else if screen === "signed-out"}<p>Sign in to accept the invitation.</p>
+        {:else if screen === "needs-name"}<p>Add your name to continue to the invitation.</p>{/if}
       {:else}<p role="status">Loading invitation…</p>{/if}
     </section>
   {/if}
@@ -570,13 +622,21 @@
   {#if screen === "connecting"}
     <p role="status">Connecting…</p>
   {:else if screen === "unavailable"}
-    <button type="button" onclick={connect}>Try again</button>
-  {:else if screen === "signed-out"}
-    <AccountEntry {loginUrl} {signInError} {rememberInvitation} />
+    <button type="button" onclick={finishSignIn}>Try again</button>
+  {:else if screen === "signed-out" || screen === "needs-name"}
+    {#key screen}
+      <AccountEntry
+        needsName={screen === "needs-name"}
+        signingOut={busy}
+        onAuthenticated={finishSignIn}
+        onSessionExpired={expireSession}
+        onSignOut={signOut}
+      />
+    {/key}
   {:else}
     <div class="workspace">
       <section aria-labelledby="compose-title">
-        <h2 id="compose-title">Compose a post</h2>
+        <h2 id="compose-title" tabindex="-1" bind:this={composeHeading}>Compose a post</h2>
         <fieldset disabled={busy || pendingSubmission !== null}>
           <label for="message">Text</label>
           <textarea id="message" rows="8" bind:value={text} oninput={invalidate}></textarea>

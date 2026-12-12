@@ -88,7 +88,7 @@ fn send(store: &Store, sender: &Account, printer: &Printer, key: &str) -> String
 
 #[test]
 fn existing_database_requires_fresh_path_without_changing_data() {
-    for version in [0, 1] {
+    for version in [0, 1, 2] {
         let db = Database::new();
         let original = Connection::open(db.path()).unwrap();
         original
@@ -118,7 +118,7 @@ fn existing_database_requires_fresh_path_without_changing_data() {
 }
 
 #[test]
-fn identities_and_sessions_are_account_scoped() {
+fn identities_and_printers_are_account_scoped() {
     let db = Database::new();
     let store = db.store();
     let clara = account(&store, "Clara");
@@ -131,25 +131,7 @@ fn identities_and_sessions_are_account_scoped() {
         .upsert_identity("https://identity.example", "Clara", "New name")
         .unwrap();
     assert_eq!(clara.id, updated.id);
-    store
-        .create_session(&[1; 32], &clara.id, NOW + 100, "provider-token", NOW)
-        .unwrap();
-    store.touch_session(&[1; 32], NOW + 5).unwrap();
-    store.touch_session(&[1; 32], NOW + 1).unwrap();
-    let session = store.session_account(&[1; 32], NOW + 20).unwrap().unwrap();
-    assert_eq!(session.account.id, clara.id);
-    assert_eq!(session.account.name, "New name");
-    assert_eq!(session.provider_token, "provider-token");
-    assert_eq!(session.checked_at, NOW + 5);
-    assert!(store.session_account(&[2; 32], NOW).unwrap().is_none());
-    assert!(
-        store
-            .session_account(&[1; 32], NOW + 100)
-            .unwrap()
-            .is_none()
-    );
-    store.delete_session(&[1; 32]).unwrap();
-    assert!(store.session_account(&[1; 32], NOW + 20).unwrap().is_none());
+    assert_eq!(updated.name, "New name");
 
     let device = printer(&store, &clara, "Clara's printer");
     let draft = store.create_preview(&clara.id, raster(), NOW).unwrap();

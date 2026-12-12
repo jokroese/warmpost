@@ -20,7 +20,7 @@ pub use social::{CreatedInvitation, Grant, Invitation, InvitationView, Printer};
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone)]
 pub struct Store {
@@ -31,12 +31,6 @@ pub struct Store {
 pub struct Account {
     pub id: String,
     pub name: String,
-}
-
-pub struct SessionAccount {
-    pub account: Account,
-    pub provider_token: String,
-    pub checked_at: i64,
 }
 
 impl Store {
@@ -91,77 +85,37 @@ impl Store {
 
     pub fn ready(&self) -> Result<()> {
         self.connect()?
-            .query_row("SELECT count(*) FROM sessions WHERE 0", [], |_| Ok(()))?;
+            .query_row("SELECT count(*) FROM accounts WHERE 0", [], |_| Ok(()))?;
         Ok(())
     }
 
     pub fn upsert_identity(&self, issuer: &str, subject: &str, name: &str) -> Result<Account> {
-        self.connect()?
+        let connection = self.connect()?;
+        let read_account = |row: &Row<'_>| {
+            Ok(Account {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        };
+        if let Some(account) = connection
+            .query_row(
+                "SELECT id, name FROM accounts WHERE issuer=?1 AND subject=?2 AND name=?3",
+                params![issuer, subject, name],
+                read_account,
+            )
+            .optional()?
+        {
+            return Ok(account);
+        }
+        connection
             .query_row(
                 "INSERT INTO accounts (id, issuer, subject, name) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (issuer, subject) DO UPDATE SET name=excluded.name
                  RETURNING id, name",
                 params![Uuid::new_v4().to_string(), issuer, subject, name],
-                |row| {
-                    Ok(Account {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                    })
-                },
+                read_account,
             )
             .map_err(Into::into)
-    }
-
-    pub fn create_session(
-        &self,
-        key: &[u8; 32],
-        account_id: &str,
-        expires: i64,
-        provider_token: &str,
-        now: i64,
-    ) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO sessions (id, account_id, expires, provider_token, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![key, account_id, expires, provider_token, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn session_account(&self, key: &[u8; 32], now: i64) -> Result<Option<SessionAccount>> {
-        self.connect()?
-            .query_row(
-                "SELECT a.id, a.name, s.provider_token, s.checked_at
-                 FROM sessions s JOIN accounts a ON a.id=s.account_id
-                 WHERE s.id=?1 AND s.expires>?2",
-                params![key, now],
-                |row| {
-                    Ok(SessionAccount {
-                        account: Account {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                        },
-                        provider_token: row.get(2)?,
-                        checked_at: row.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn touch_session(&self, key: &[u8; 32], now: i64) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE sessions SET checked_at=max(checked_at,?2) WHERE id=?1",
-            params![key, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_session(&self, key: &[u8; 32]) -> Result<()> {
-        self.connect()?
-            .execute("DELETE FROM sessions WHERE id=?1", [key])?;
-        Ok(())
     }
 }
 

@@ -1,3 +1,11 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
     ColorType, DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage,
@@ -11,57 +19,111 @@ use super::*;
 const ORIGIN: &str = "https://warmpost.example";
 const SECRET: &str = "ef36f91d7b32e8fa22f0cdf4841bfe9c72e4203c51487630852035c89b950c77";
 
-struct TestDir(PathBuf);
+#[derive(Default)]
+struct TestProvider {
+    sessions: Mutex<HashMap<String, Value>>,
+    unavailable: AtomicBool,
+}
+
+impl TestProvider {
+    async fn get_session(
+        State(provider): State<Arc<Self>>,
+        Query(query): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Response {
+        assert_eq!(
+            query.get("disableCookieCache").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            query.get("disableRefresh").map(String::as_str),
+            Some("true")
+        );
+        if provider.unavailable.load(Ordering::Relaxed) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let cookie = headers[header::COOKIE].to_str().unwrap();
+        let session = provider.sessions.lock().unwrap().get(cookie).cloned();
+        Json(session).into_response()
+    }
+
+    async fn sign_out(State(provider): State<Arc<Self>>, headers: HeaderMap) -> Response {
+        assert_eq!(headers[header::ORIGIN], ORIGIN);
+        let cookie = headers[header::COOKIE].to_str().unwrap();
+        provider.sessions.lock().unwrap().remove(cookie);
+        let mut response = Json(json!({"success": true})).into_response();
+        for value in [
+            "better-auth.session_token=; Max-Age=0; Path=/; HttpOnly",
+            "better-auth.session_data=; Max-Age=0; Path=/; HttpOnly",
+        ] {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, HeaderValue::from_static(value));
+        }
+        response
+    }
+}
+
+struct TestDir {
+    path: PathBuf,
+    provider: Arc<TestProvider>,
+}
+
 impl TestDir {
     fn new() -> Self {
-        let dir = env::temp_dir().join(format!("warmpost-test-{}", Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
+        let path = env::temp_dir().join(format!("warmpost-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self {
+            path,
+            provider: Arc::new(TestProvider::default()),
+        }
     }
+
     fn store(&self) -> Store {
-        Store::open(self.0.join("test.sqlite3")).unwrap()
+        Store::open(self.path.join("test.sqlite3")).unwrap()
     }
-    fn router(&self) -> Router {
+
+    async fn router(&self) -> Router {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Router::new()
+            .route("/api/auth/get-session", get(TestProvider::get_session))
+            .route("/api/auth/sign-out", post(TestProvider::sign_out))
+            .with_state(self.provider.clone());
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         super::router(
             Arc::new(App::new(
                 self.store(),
-                Auth::new(ORIGIN, SECRET).unwrap(),
-                None,
+                Auth::new(ORIGIN, SECRET, &provider_url).unwrap(),
             )),
-            self.0.clone(),
+            self.path.clone(),
         )
     }
+
     fn account(&self, name: &str) -> (String, String, String) {
-        let store = self.store();
-        let account = store
-            .upsert_identity("https://identity.example", name, name)
+        let account = self
+            .store()
+            .upsert_identity(auth::ISSUER, name, name)
             .unwrap();
-        let (session, cookie) = Auth::new(ORIGIN, SECRET).unwrap().mint();
-        store
-            .create_session(
-                &session.key,
-                &account.id,
-                now() + 3600,
-                "test-provider-token",
-                now(),
-            )
-            .unwrap();
-        (
-            account.id,
-            cookie
-                .to_str()
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap()
-                .to_owned(),
-            session.csrf_token,
-        )
+        let id = Uuid::new_v4().to_string();
+        let cookie = format!("better-auth.session_token={id}");
+        let expires_at = chrono::DateTime::from_timestamp(now() + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        self.provider.sessions.lock().unwrap().insert(cookie.clone(), json!({
+            "session": {"id": id, "userId": name, "expiresAt": expires_at, "token": "provider-token"},
+            "user": {"id": name, "emailVerified": true, "name": name},
+        }));
+        let csrf_token = Auth::new(ORIGIN, SECRET, "http://127.0.0.1")
+            .unwrap()
+            .csrf_token(&id);
+        (account.id, cookie, csrf_token)
     }
 }
+
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -111,7 +173,7 @@ fn preview_upload(post: render::Post) -> Value {
 #[tokio::test]
 async fn sessions_require_csrf_and_remain_separate_from_device_credentials() {
     let dir = TestDir::new();
-    let app = dir.router();
+    let app = dir.router().await;
     let (_, cookie, csrf) = dir.account("alice");
     assert_eq!(
         request(&app, "GET", "/api/printers", None, &[])
@@ -195,11 +257,18 @@ async fn sessions_require_csrf_and_remain_separate_from_device_credentials() {
         .status(),
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        request(&app, "DELETE", "/api/session", None, &browser)
-            .await
-            .status(),
-        StatusCode::NO_CONTENT
+    let logout = request(&app, "DELETE", "/api/session", None, &browser).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    let cookies: Vec<_> = logout
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert_eq!(cookies.len(), 2);
+    assert!(
+        cookies
+            .iter()
+            .all(|cookie| cookie.to_str().unwrap().contains("Max-Age=0"))
     );
     assert_eq!(
         request(&app, "GET", "/api/session", None, &browser)
@@ -208,19 +277,119 @@ async fn sessions_require_csrf_and_remain_separate_from_device_credentials() {
         StatusCode::UNAUTHORIZED
     );
     let repeat = request(&app, "DELETE", "/api/session", None, &browser).await;
-    assert_eq!(repeat.status(), StatusCode::NO_CONTENT);
-    assert!(
-        repeat.headers()[header::SET_COOKIE]
-            .to_str()
+    assert_eq!(repeat.status(), StatusCode::UNAUTHORIZED);
+    assert!(!repeat.headers().contains_key(header::SET_COOKIE));
+}
+
+#[tokio::test]
+async fn provider_sessions_are_current_verified_and_bound_to_csrf() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let (account, cookie, csrf) = dir.account("alice");
+    let (_, second_cookie, second_csrf) = dir.account("alice");
+    assert_ne!(csrf, second_csrf);
+    let headers = [("cookie", cookie.as_str())];
+    let second_headers = [("cookie", second_cookie.as_str())];
+    let first = request(&app, "GET", "/api/session", None, &headers).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(first).await,
+        json!({
+            "account_id": account, "account_name": "alice", "csrf_token": csrf,
+        })
+    );
+    let second = request(&app, "GET", "/api/session", None, &second_headers).await;
+    assert_eq!(
+        response_json(second).await,
+        json!({
+            "account_id": account, "account_name": "alice", "csrf_token": second_csrf,
+        })
+    );
+    let wrong_csrf = [
+        ("cookie", second_cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", csrf.as_str()),
+    ];
+    assert_eq!(
+        request(&app, "DELETE", "/api/session", None, &wrong_csrf)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let provider_record = dir
+        .provider
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&cookie)
+        .unwrap()
+        .clone();
+    let mut record = provider_record.clone();
+    record["user"]["name"] = json!("");
+    dir.provider
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(cookie.clone(), record);
+    let updated = request(&app, "GET", "/api/session", None, &headers).await;
+    assert_eq!(
+        response_json(updated).await,
+        json!({
+            "account_id": account, "account_name": "", "csrf_token": csrf,
+        })
+    );
+
+    for (field, value, status) in [
+        (
+            ["user", "emailVerified"],
+            json!(false),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ["session", "expiresAt"],
+            json!("2000-01-01T00:00:00Z"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ["session", "expiresAt"],
+            json!("invalid"),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            ["session", "userId"],
+            json!("wrong-user"),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (["session", "id"], json!(""), StatusCode::BAD_GATEWAY),
+    ] {
+        let mut record = provider_record.clone();
+        record[field[0]][field[1]] = value;
+        dir.provider
+            .sessions
+            .lock()
             .unwrap()
-            .contains("Max-Age=0")
+            .insert(cookie.clone(), record);
+        assert_eq!(
+            request(&app, "GET", "/api/session", None, &headers)
+                .await
+                .status(),
+            status
+        );
+    }
+    dir.provider.unavailable.store(true, Ordering::Relaxed);
+    assert_eq!(
+        request(&app, "GET", "/api/session", None, &second_headers)
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
 }
 
 #[tokio::test]
 async fn invitation_grants_only_send_access_and_preview_stays_private() {
     let dir = TestDir::new();
-    let app = dir.router();
+    let app = dir.router().await;
     let (_, bob_cookie, bob_csrf) = dir.account("bob");
     let (_, alice_cookie, alice_csrf) = dir.account("alice");
     let bob = [
@@ -377,7 +546,7 @@ async fn invitation_grants_only_send_access_and_preview_stays_private() {
 #[tokio::test]
 async fn only_first_print_authorisation_permits_output_and_missing_status_is_scoped() {
     let dir = TestDir::new();
-    let app = dir.router();
+    let app = dir.router().await;
     let (owner, cookie, csrf) = dir.account("owner");
     let browser = [
         ("cookie", cookie.as_str()),
@@ -484,29 +653,9 @@ async fn only_first_print_authorisation_permits_output_and_missing_status_is_sco
 }
 
 #[tokio::test]
-async fn a_failed_callback_does_not_clear_a_newer_sign_in_cookie() {
-    let dir = TestDir::new();
-    let app = dir.router();
-    let response = request(
-        &app,
-        "GET",
-        "/api/auth/callback?state=stale&code=old",
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert!(!response.headers().contains_key(header::SET_COOKIE));
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        "/?signin_error=unavailable"
-    );
-}
-
-#[tokio::test]
 async fn preview_rejects_invalid_protocol_and_raster() {
     let dir = TestDir::new();
-    let app = dir.router();
+    let app = dir.router().await;
     let (_, cookie, csrf) = dir.account("alice");
     let headers = [
         ("cookie", cookie.as_str()),
@@ -660,50 +809,30 @@ fn render_jpeg_exif_rotates_before_layout_and_rejects_invalid_inputs() {
     );
 }
 
-#[test]
-fn sign_in_errors_return_to_the_app_without_exposing_provider_details() {
-    for (error, reason) in [
-        (ApiError::forbidden("private error"), "verify-email"),
-        (ApiError::unauthorised("private error"), "retry"),
-        (
-            ApiError::new(StatusCode::BAD_GATEWAY, "private provider error"),
-            "unavailable",
-        ),
-        (
-            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "private error"),
-            "rate-limit",
-        ),
-        (
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "private error"),
-            "unavailable",
-        ),
-    ] {
-        let response = sign_in_error(error);
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            format!("/?signin_error={reason}")
-        );
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
-    }
-}
-
 #[tokio::test]
-async fn account_entry_routes_return_to_the_app_when_sign_in_is_unavailable() {
+async fn legacy_account_routes_redirect_to_the_app_and_keep_valid_invitation_tokens() {
     let dir = TestDir::new();
-    let app = dir.router();
+    let app = dir.router().await;
+    let valid_invitation = "f".repeat(64);
     for path in [
         "/api/auth/login",
         "/api/auth/signup",
         "/api/auth/account",
         "/api/auth/email",
+        "/api/auth/callback",
     ] {
-        let response = request(&app, "GET", path, None, &[]).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            "/?signin_error=unavailable"
-        );
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        for (query, destination) in [
+            ("".to_owned(), "/".to_owned()),
+            ("?invite=invalid&code=stale".to_owned(), "/".to_owned()),
+            (
+                format!("?invite={valid_invitation}"),
+                format!("/?invite={valid_invitation}"),
+            ),
+        ] {
+            let response = request(&app, "GET", &format!("{path}{query}"), None, &[]).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], destination);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
     }
 }

@@ -160,7 +160,6 @@ impl Store {
                                   AND d.state IN ('queued', 'received', 'attempting'))",
                 [now - DELIVERY_LIFETIME],
             )?;
-            tx.execute("DELETE FROM sessions WHERE expires<=?1", [now])?;
             // Keep identities, digests and outcomes for receiver recovery and idempotent retries.
             Ok(())
         })

@@ -16,7 +16,14 @@ COPY frontend/ ./
 COPY --from=backend /build/backend/renderer/pkg/ ./src/generated/
 RUN pnpm run build
 
-FROM debian:bookworm-slim
+FROM node:24.21.0-bookworm-slim AS auth
+WORKDIR /build/auth
+RUN npm install --global pnpm@10.34.6
+COPY auth/package.json auth/pnpm-lock.yaml ./
+RUN pnpm install --prod --frozen-lockfile
+COPY auth/ ./
+
+FROM node:24.21.0-bookworm-slim
 RUN apt-get update \
     && apt-get install --no-install-recommends --yes curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -24,12 +31,14 @@ RUN apt-get update \
 
 COPY --from=backend /build/backend/target/release/warmpost-server /usr/local/bin/warmpost-server
 COPY --from=frontend /build/frontend/dist/ /opt/warmpost/public/
+COPY --from=auth /build/auth/ /opt/warmpost/auth/
 
-ENV WARMPOST_BIND=0.0.0.0:8000 \
-    WARMPOST_DATA=/var/lib/warmpost \
+ENV NODE_ENV=production \
+    WARMPOST_EDGE_BIND=0.0.0.0:8000 \
+    WARMPOST_DATA=/var/lib/warmpost/email-accounts-v1 \
     WARMPOST_STATIC=/opt/warmpost/public
 USER 10001:10001
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
     CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8000/healthz"]
-ENTRYPOINT ["/usr/local/bin/warmpost-server"]
+ENTRYPOINT ["node", "/opt/warmpost/auth/server.mjs"]

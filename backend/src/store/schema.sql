@@ -5,14 +5,6 @@ CREATE TABLE accounts (
     name TEXT NOT NULL,
     UNIQUE (issuer, subject)
 );
-CREATE TABLE sessions (
-    id BLOB PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES accounts(id),
-    expires INTEGER NOT NULL,
-    provider_token TEXT NOT NULL,
-    checked_at INTEGER NOT NULL
-);
-CREATE INDEX session_expiry ON sessions(expires);
 CREATE TABLE printers (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES accounts(id),

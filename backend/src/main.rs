@@ -1,5 +1,4 @@
 mod auth;
-mod oidc;
 mod store;
 
 use std::{
@@ -28,7 +27,7 @@ use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use auth::{Auth, RateLimit, SESSION_SECONDS, Session};
+use auth::{Auth, RateLimit, Session};
 use store::{ReportState, Store};
 use warmpost_renderer as render;
 
@@ -110,20 +109,16 @@ impl IntoResponse for ApiError {
 struct App {
     store: Store,
     auth: Auth,
-    login_rate: RateLimit,
     render_rate: RateLimit,
-    oidc: Option<oidc::Oidc>,
     render_slots: Arc<Semaphore>,
 }
 
 impl App {
-    fn new(store: Store, auth: Auth, oidc: Option<oidc::Oidc>) -> Self {
+    fn new(store: Store, auth: Auth) -> Self {
         Self {
             store,
             auth,
-            login_rate: RateLimit::per_minute(120),
             render_rate: RateLimit::per_minute(600),
-            oidc,
             render_slots: Arc::new(Semaphore::new(2)),
         }
     }
@@ -132,12 +127,6 @@ impl App {
 #[derive(Deserialize)]
 struct LoginQuery {
     invite: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CallbackQuery {
-    state: Option<String>,
-    code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,11 +196,11 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
     Router::new()
         .route("/healthz", get(ready))
         .route("/api/session", get(current_session).delete(logout))
-        .route("/api/auth/login", get(login))
-        .route("/api/auth/callback", get(login_callback))
-        .route("/api/auth/signup", get(signup))
-        .route("/api/auth/email", get(email_signin))
-        .route("/api/auth/account", get(account_settings))
+        .route("/api/auth/login", get(legacy_sign_in))
+        .route("/api/auth/callback", get(legacy_sign_in))
+        .route("/api/auth/signup", get(legacy_sign_in))
+        .route("/api/auth/email", get(legacy_sign_in))
+        .route("/api/auth/account", get(legacy_sign_in))
         .route("/api/connections", get(connections))
         .route("/api/invitations/{token}", get(inspect_invitation))
         .route("/api/invitations/{token}/accept", post(accept_invitation))
@@ -342,160 +331,30 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 async fn authenticate(app: &App, headers: &HeaderMap, mutation: bool) -> Result<Session> {
-    let mut session = app.auth.read_session(headers)?;
+    let verified = app.auth.verify(headers).await?;
     if mutation {
-        app.auth.check_csrf(headers, &session)?;
+        app.auth.check_csrf(headers, &verified.csrf_token)?;
     }
     let store = app.store.clone();
-    let key = session.key;
-    let mut record = blocking(move || store.session_account(&key, now()))
-        .await?
-        .ok_or_else(|| ApiError::unauthorised("Sign in to continue."))?;
-    if let Some(provider) = &app.oidc {
-        if now() - record.checked_at >= 60 {
-            match provider.is_active(&record.provider_token).await {
-                Ok(false) => {
-                    let store = app.store.clone();
-                    blocking(move || store.delete_session(&key)).await?;
-                    return Err(ApiError::unauthorised(
-                        "Your sign-in has ended. Sign in again.",
-                    ));
-                }
-                Ok(true) => {
-                    let store = app.store.clone();
-                    blocking(move || store.touch_session(&key, now())).await?;
-                }
-                // An outage does not extend the fixed, token-bounded session expiry.
-                Err(_) => eprintln!("Identity provider revalidation unavailable"),
-            }
-            let store = app.store.clone();
-            record = blocking(move || store.session_account(&key, now()))
-                .await?
-                .ok_or_else(|| ApiError::unauthorised("Your sign-in has ended. Sign in again."))?;
-        }
-    }
-    session.account_id = record.account.id;
-    session.account_name = record.account.name;
-    Ok(session)
-}
-
-async fn login(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Response {
-    match begin_login(app, query) {
-        Ok(response) => response,
-        Err(error) => sign_in_error(error),
-    }
-}
-
-fn begin_login(app: Arc<App>, query: LoginQuery) -> Result<Response> {
-    app.login_rate
-        .check("Too many sign-in requests. Try again shortly.")?;
-    let provider = app
-        .oidc
-        .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is unavailable."))?;
-    if let Some(token) = &query.invite {
-        validate_invitation_token(token)?;
-    }
-    let (url, cookie) = provider.begin(query.invite)?;
-    let mut response = Redirect::to(&url).into_response();
-    response.headers_mut().append(header::SET_COOKIE, cookie);
-    Ok(response)
-}
-
-fn sign_in_error(error: ApiError) -> Response {
-    let reason = match error.status {
-        StatusCode::FORBIDDEN => "verify-email",
-        StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => "unavailable",
-        StatusCode::TOO_MANY_REQUESTS => "rate-limit",
-        _ => "retry",
-    };
-    Redirect::to(&format!("/?signin_error={reason}")).into_response()
-}
-
-// Keep old email-entry bookmarks on the supported OIDC journey.
-async fn email_signin(State(app): State<Arc<App>>, Query(query): Query<LoginQuery>) -> Response {
-    login(State(app), Query(query)).await
-}
-
-async fn signup(State(app): State<Arc<App>>) -> Response {
-    account_page(app, true)
-}
-
-async fn account_settings(State(app): State<Arc<App>>) -> Response {
-    account_page(app, false)
-}
-
-fn account_page(app: Arc<App>, signup: bool) -> Response {
-    match &app.oidc {
-        Some(provider) => Redirect::to(&provider.account_page(signup)).into_response(),
-        None => sign_in_error(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Sign-in is unavailable.",
-        )),
-    }
-}
-
-async fn login_callback(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Query(query): Query<CallbackQuery>,
-) -> Response {
-    match complete_login(app, headers, query).await {
-        Ok(mut response) => {
-            response
-                .headers_mut()
-                .append(header::SET_COOKIE, oidc::expired_cookie());
-            response
-        }
-        // A stale callback must not clear a newer browser-bound sign-in transaction.
-        Err(error) => sign_in_error(error),
-    }
-}
-
-async fn complete_login(
-    app: Arc<App>,
-    headers: HeaderMap,
-    query: CallbackQuery,
-) -> Result<Response> {
-    let provider = app
-        .oidc
-        .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Sign-in is unavailable."))?;
-    let login = provider
-        .complete(
-            &headers,
-            query.state.as_deref().unwrap_or_default(),
-            query.code.as_deref(),
-        )
-        .await?;
-    let destination = match login.invitation {
-        Some(token) => {
-            validate_invitation_token(&token)?;
-            format!("/?invite={token}")
-        }
-        None => "/".to_owned(),
-    };
-    let (session, cookie) = app.auth.mint();
-    let expires =
-        now() + SESSION_SECONDS.min(login.expires_in.as_secs().min(i64::MAX as u64) as i64);
-    blocking(move || {
-        let account = app.store.upsert_identity(
-            &login.identity.issuer,
-            &login.identity.subject,
-            &login.identity.name,
-        )?;
-        app.store.create_session(
-            &session.key,
-            &account.id,
-            expires,
-            &login.access_token,
-            now(),
-        )
+    let account = blocking(move || {
+        store.upsert_identity(auth::ISSUER, &verified.subject, &verified.account_name)
     })
     .await?;
-    let mut response = Redirect::to(&destination).into_response();
-    response.headers_mut().append(header::SET_COOKIE, cookie);
-    Ok(response)
+    Ok(Session {
+        csrf_token: verified.csrf_token,
+        account_id: account.id,
+        account_name: account.name,
+    })
+}
+
+async fn legacy_sign_in(Query(query): Query<LoginQuery>) -> Redirect {
+    match query
+        .invite
+        .filter(|token| validate_invitation_token(token).is_ok())
+    {
+        Some(token) => Redirect::to(&format!("/?invite={token}")),
+        None => Redirect::to("/"),
+    }
 }
 
 async fn current_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Session>> {
@@ -503,13 +362,10 @@ async fn current_session(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<impl IntoResponse> {
-    let session = app.auth.read_session(&headers)?;
-    app.auth.check_csrf(&headers, &session)?;
-    blocking(move || app.store.delete_session(&session.key)).await?;
-    Ok((
-        StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, auth::expired_cookie())],
-    ))
+    let verified = app.auth.verify(&headers).await?;
+    app.auth.check_csrf(&headers, &verified.csrf_token)?;
+    let cookies = app.auth.sign_out(&headers).await?;
+    Ok((StatusCode::NO_CONTENT, cookies))
 }
 
 async fn create_preview(State(app): State<Arc<App>>, request: Request) -> Result<Json<PreviewId>> {
@@ -997,14 +853,8 @@ async fn delivery_status(
 async fn main() -> anyhow::Result<()> {
     let required = |key: &str| env::var(key).with_context(|| format!("{key} is required"));
     let origin = required("WARMPOST_ORIGIN")?;
-    let auth = Auth::new(&origin, &required("WARMPOST_SESSION_SECRET")?)?;
-    let oidc = oidc::Oidc::new(
-        &origin,
-        &required("WARMPOST_OIDC_ISSUER")?,
-        &required("WARMPOST_OIDC_CLIENT_ID")?,
-        &required("WARMPOST_OIDC_CLIENT_SECRET")?,
-    )
-    .await?;
+    let auth_url = env::var("WARMPOST_AUTH_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".into());
+    let auth = Auth::new(&origin, &required("WARMPOST_SESSION_SECRET")?, &auth_url)?;
     let static_dir =
         env::var_os("WARMPOST_STATIC").map_or_else(|| "frontend/dist".into(), PathBuf::from);
     let data_dir = env::var_os("WARMPOST_DATA").map_or_else(|| ".data".into(), PathBuf::from);
@@ -1035,7 +885,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let bind: SocketAddr = env::var("WARMPOST_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8000".into())
+        .unwrap_or_else(|_| "127.0.0.1:8001".into())
         .parse()
         .context("invalid WARMPOST_BIND socket address")?;
     let listener = tokio::net::TcpListener::bind(bind)
@@ -1044,7 +894,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("Warmpost listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        router(Arc::new(App::new(store, auth, Some(oidc))), static_dir),
+        router(Arc::new(App::new(store, auth)), static_dir),
     )
     .with_graceful_shutdown(shutdown())
     .await?;

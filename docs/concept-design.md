@@ -4,7 +4,7 @@ Warmpost lets connected people send text and images that print automatically. Ea
 
 ## Accounts and printer ownership
 
-Accounts are open; invitations restrict access to each printer. Pocket ID manages passkeys and verified-email recovery. Warmpost identifies accounts by issuer and subject, never by email address.
+Accounts are open; invitations restrict access to each printer. Better Auth manages email-code signup and sign-in inside Warmpost. Verifying a code confirms the email address and starts a session; new users then add their name. Warmpost identifies accounts by the authentication service’s stable user ID, never by email address.
 
 A printer belongs to one account and has a stable destination identity. Replacing hardware rotates its credential while preserving settings and connections. Deleting a printer revokes its credentials, invitations and connections and cancels work that has not been authorised to print. A later registration is a new destination.
 

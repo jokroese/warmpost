@@ -16,6 +16,7 @@
     "typecheck": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit"
   },
   "dependencies": {
+    "better-auth": "1.7.30",
     "qrcode": "1.5.4",
     "svelte": "^5.0.0"
   },
