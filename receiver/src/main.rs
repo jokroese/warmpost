@@ -31,7 +31,10 @@ use mbedtls_rs::Tls;
 use static_cell::StaticCell;
 use tinyrlibc as _;
 use trouble_host::prelude::*;
-use warmpost_receiver::delivery::{Key, MAX_BYTES, State};
+use warmpost_receiver::{
+    delivery::{Key, MAX_BYTES, ReportOutcome, State},
+    journal::Record,
+};
 
 use crate::{
     printer::{Ble, BleStack},
@@ -62,9 +65,9 @@ async fn main(spawner: Spawner) {
 
     let mut storage = Storage::open(FlashStorage::new(peripherals.FLASH)).expect("open journal");
     if let Some(record) = storage.record()
-        && record.state == State::Attempting
+        && let Some(state) = record.state.interrupted_attempt()
     {
-        store(&mut storage, record.key, State::Uncertain);
+        store(&mut storage, record.key, state);
         println!("RECOVER {} uncertain", record.key.id());
     }
 
@@ -191,12 +194,15 @@ async fn receive<'stack>(
     loop {
         if let Some(record) = storage.record()
             && record.state.terminal()
+            && record.state != State::Closed
             && acknowledged != Some(record)
         {
-            if report(relay, record.key, record.state).await {
+            if report(relay, record.key, record.state).await == Some(ReportOutcome::Accepted) {
                 acknowledged = Some(record);
             } else {
-                Timer::after_secs(5).await;
+                if !reconcile(relay, storage, record).await {
+                    Timer::after_secs(5).await;
+                }
                 continue;
             }
         }
@@ -210,9 +216,12 @@ async fn receive<'stack>(
                         println!("HALT: unexpected repeat or changed raster for {}", key.id());
                         core::future::pending::<()>().await;
                     }
-                    if record.key != key && !record.state.terminal() {
-                        println!("HALT: outstanding delivery identity changed");
-                        core::future::pending::<()>().await;
+                    if record.key != key && record.state == State::Received {
+                        // Policy can release or cancel the previous claim while the receiver is offline.
+                        if !reconcile(relay, storage, record).await {
+                            Timer::after_secs(5).await;
+                        }
+                        continue;
                     }
                 }
                 if job.server_attempting {
@@ -242,9 +251,16 @@ async fn receive<'stack>(
                 {
                     store(storage, key, State::Received);
                 }
-                if !report(relay, key, State::Received).await {
-                    Timer::after_secs(5).await;
-                    continue;
+                match report(relay, key, State::Received).await {
+                    Some(ReportOutcome::Accepted) => {}
+                    Some(ReportOutcome::Closed) => {
+                        store(storage, key, State::Closed);
+                        continue;
+                    }
+                    _ => {
+                        Timer::after_secs(5).await;
+                        continue;
+                    }
                 }
                 let print = printer::print(
                     bluetooth,
@@ -257,13 +273,16 @@ async fn receive<'stack>(
                             return false;
                         }
                         store(storage, key, State::Attempting);
-                        report(relay, key, State::Attempting).await && Instant::now() < job.deadline
+                        let outcome = report(relay, key, State::Attempting).await;
+                        if let Some(state) = outcome.and_then(ReportOutcome::journal_update) {
+                            store(storage, key, state);
+                        }
+                        outcome == Some(ReportOutcome::Accepted) && Instant::now() < job.deadline
                     },
                 )
                 .await;
 
-                let attempted =
-                    matches!(storage.record(), Some(record) if record.state == State::Attempting);
+                let state = storage.record().expect("delivery journal record").state;
                 let terminal = match print {
                     Ok(()) => Some(State::Sent),
                     Err(error) => {
@@ -273,13 +292,7 @@ async fn receive<'stack>(
                             }
                             printer::Error::Deferred => {}
                         }
-                        if attempted {
-                            Some(State::Uncertain)
-                        } else if matches!(error, printer::Error::Deferred) {
-                            None
-                        } else {
-                            Some(State::Failed)
-                        }
+                        state.after_print_error(matches!(error, printer::Error::Deferred))
                     }
                 };
                 if let Some(state) = terminal {
@@ -287,7 +300,13 @@ async fn receive<'stack>(
                     continue;
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(record) = storage.record()
+                    && record.state == State::Received
+                {
+                    reconcile(relay, storage, record).await;
+                }
+            }
             Err(error) => match error {
                 relay::Error::Status(status) => println!("CLAIM: HTTP {status}"),
                 relay::Error::Tls(error) => println!("CLAIM: TLS {error:?}"),
@@ -305,15 +324,29 @@ fn store(storage: &mut Storage, key: Key, state: State) {
     println!("JOURNAL {} {}", key.id(), state.as_str());
 }
 
-async fn report(relay: &Relay<'_>, key: Key, state: State) -> bool {
+async fn reconcile(relay: &Relay<'_>, storage: &mut Storage, record: Record) -> bool {
+    match relay.status(record.key).await {
+        Ok(status) => {
+            if let Some(state) = status.reconcile(record.state) {
+                store(storage, record.key, state);
+                return true;
+            }
+            println!("STATUS {} {status:?}", record.key.id());
+        }
+        Err(error) => println!("STATUS {} {error:?}", record.key.id()),
+    }
+    false
+}
+
+async fn report(relay: &Relay<'_>, key: Key, state: State) -> Option<ReportOutcome> {
     match relay.report(key, state).await {
-        Ok(()) => {
-            println!("REPORT {} {}", key.id(), state.as_str());
-            true
+        Ok(outcome) => {
+            println!("REPORT {} {} {outcome:?}", key.id(), state.as_str());
+            Some(outcome)
         }
         Err(error) => {
             println!("REPORT {} {} {error:?}", key.id(), state.as_str());
-            false
+            None
         }
     }
 }

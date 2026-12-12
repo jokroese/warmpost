@@ -98,6 +98,8 @@ pub enum State {
     Failed,
     Uncertain,
     Expired,
+    Deferred,
+    Closed,
 }
 
 impl State {
@@ -109,6 +111,8 @@ impl State {
             4 => Some(Self::Failed),
             5 => Some(Self::Uncertain),
             6 => Some(Self::Expired),
+            7 => Some(Self::Deferred),
+            8 => Some(Self::Closed),
             _ => None,
         }
     }
@@ -121,13 +125,154 @@ impl State {
             Self::Failed => "failed",
             Self::Uncertain => "uncertain",
             Self::Expired => "expired",
+            Self::Deferred => "deferred",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub fn interrupted_attempt(self) -> Option<Self> {
+        (self == Self::Attempting).then_some(Self::Uncertain)
+    }
+
+    pub fn after_print_error(self, deferred_by_printer: bool) -> Option<Self> {
+        match self {
+            Self::Attempting => Some(Self::Uncertain),
+            Self::Received if !deferred_by_printer => Some(Self::Failed),
+            _ => None,
         }
     }
 
     pub fn terminal(self) -> bool {
         matches!(
             self,
-            Self::Sent | Self::Failed | Self::Uncertain | Self::Expired
+            Self::Sent | Self::Failed | Self::Uncertain | Self::Expired | Self::Closed
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportOutcome {
+    Accepted,
+    Deferred,
+    Closed,
+}
+
+impl ReportOutcome {
+    pub fn from_status(state: State, status: u16, decision: Option<&[u8]>) -> Option<Self> {
+        match (state, status, decision) {
+            (State::Deferred | State::Closed, _, _) => None,
+            (_, 204, None) => Some(Self::Accepted),
+            (State::Attempting, 409, Some(b"deferred")) => Some(Self::Deferred),
+            (State::Received | State::Attempting, 410, Some(b"cancelled")) => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
+    pub fn journal_update(self) -> Option<State> {
+        match self {
+            Self::Accepted => None,
+            Self::Deferred => Some(State::Deferred),
+            Self::Closed => Some(State::Closed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryStatus {
+    WaitingForAuthorisation { claimed: bool },
+    Authorised,
+    Closed,
+}
+
+impl DeliveryStatus {
+    pub fn parse(state: &str, attempted: bool, claimed: bool) -> Option<Self> {
+        match (state, attempted) {
+            ("queued" | "received", false) => Some(Self::WaitingForAuthorisation { claimed }),
+            ("attempting", true) => Some(Self::Authorised),
+            ("failed" | "expired" | "cancelled", false) | ("sent", true) | ("uncertain", _) => {
+                Some(Self::Closed)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reconcile(self, local: State) -> Option<State> {
+        match (self, local) {
+            (Self::WaitingForAuthorisation { .. }, State::Received | State::Uncertain)
+            | (Self::WaitingForAuthorisation { claimed: false }, State::Failed) => {
+                Some(State::Deferred)
+            }
+            (Self::Authorised, State::Received) => Some(State::Uncertain),
+            (Self::Closed, _) => Some(State::Closed),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_final_acknowledgement_allows_transfer() {
+        let response =
+            |code, decision| ReportOutcome::from_status(State::Attempting, code, decision);
+        assert_eq!(response(204, None), Some(ReportOutcome::Accepted));
+        assert_eq!(
+            response(409, Some(b"deferred")).and_then(ReportOutcome::journal_update),
+            Some(State::Deferred)
+        );
+        assert_eq!(
+            response(410, Some(b"cancelled")).and_then(ReportOutcome::journal_update),
+            Some(State::Closed)
+        );
+        for code in [200, 401, 404, 409, 410, 412, 500, 503] {
+            assert_eq!(response(code, None), None);
+        }
+        assert_eq!(response(409, Some(b"cancelled")), None);
+        assert_eq!(
+            ReportOutcome::from_status(State::Received, 409, Some(b"deferred")),
+            None
+        );
+        assert_eq!(
+            ReportOutcome::from_status(State::Received, 410, Some(b"cancelled")),
+            Some(ReportOutcome::Closed)
+        );
+        assert_eq!(
+            ReportOutcome::from_status(State::Uncertain, 410, Some(b"cancelled")),
+            None
+        );
+    }
+
+    #[test]
+    fn cancelled_received_record_can_be_replaced_by_next_claim() {
+        let closed = DeliveryStatus::parse("cancelled", false, false).unwrap();
+        let state = closed.reconcile(State::Received).unwrap();
+        assert_eq!(state, State::Closed);
+        assert!(state.terminal());
+    }
+
+    #[test]
+    fn a_local_failure_stays_pending_while_its_claim_is_held() {
+        let held = DeliveryStatus::parse("queued", false, true).unwrap();
+        let released = DeliveryStatus::parse("queued", false, false).unwrap();
+        assert_eq!(held.reconcile(State::Failed), None);
+        assert_eq!(released.reconcile(State::Failed), Some(State::Deferred));
+    }
+
+    #[test]
+    fn reconciliation_preserves_uncertainty_after_a_relay_ack_is_lost() {
+        let authorised = DeliveryStatus::parse("attempting", true, true).unwrap();
+        assert_eq!(authorised.reconcile(State::Uncertain), None);
+        assert_eq!(
+            authorised.reconcile(State::Received),
+            Some(State::Uncertain)
+        );
+        assert_eq!(DeliveryStatus::parse("queued", true, false), None);
+        assert_eq!(DeliveryStatus::parse("cancelled", true, false), None);
+
+        let deferred = DeliveryStatus::parse("queued", false, false).unwrap();
+        assert_eq!(deferred.reconcile(State::Uncertain), Some(State::Deferred));
+        assert!(!State::Deferred.terminal());
     }
 }

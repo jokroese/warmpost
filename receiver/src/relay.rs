@@ -5,10 +5,12 @@ use heapless::String;
 use mbedtls_rs::{
     AuthMode, Certificate, ClientSessionConfig, Session, SessionConfig, TlsReference, X509,
 };
-use warmpost_receiver::delivery::{Key, MAX_ROWS, ROW_BYTES, State};
+use serde::Deserialize;
+use warmpost_receiver::delivery::{DeliveryStatus, Key, MAX_ROWS, ROW_BYTES, ReportOutcome, State};
 
 use mbedtls_rs::io::Write as _;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const STATUS_BODY_BYTES: usize = 128;
 const CA: &CStr = match CStr::from_bytes_with_nul(
     concat!(
         include_str!("../isrg-root-x1.pem"),
@@ -41,6 +43,25 @@ pub struct Claim {
     pub len: Option<usize>,
 }
 
+enum Request<'a> {
+    Claim(&'a mut [u8], Instant),
+    Report(State),
+    Status,
+}
+
+enum Response {
+    Claim(Option<Claim>),
+    Report(ReportOutcome),
+    Status(DeliveryStatus),
+}
+
+#[derive(Deserialize)]
+struct StatusBody<'a> {
+    state: &'a str,
+    attempted: bool,
+    claimed: bool,
+}
+
 pub struct Relay<'a> {
     stack: Stack<'a>,
     tls: TlsReference<'a>,
@@ -65,16 +86,20 @@ impl<'a> Relay<'a> {
     }
 
     pub async fn claim(&self, buffer: &mut [u8]) -> Result<Option<Claim>, Error> {
-        let started = Instant::now();
-        with_timeout(
-            REQUEST_TIMEOUT,
-            self.post("/api/device/claim", b"", Some((buffer, started))),
-        )
-        .await
-        .map_err(|_| Error::Timeout)?
+        match self
+            .request(
+                "/api/device/claim",
+                b"",
+                Request::Claim(buffer, Instant::now()),
+            )
+            .await?
+        {
+            Response::Claim(claim) => Ok(claim),
+            _ => Err(Error::Request),
+        }
     }
 
-    pub async fn report(&self, key: Key, state: State) -> Result<(), Error> {
+    pub async fn report(&self, key: Key, state: State) -> Result<ReportOutcome, Error> {
         let mut path = String::<80>::new();
         write!(path, "/api/device/jobs/{}/report", key.id()).map_err(|_| Error::Request)?;
         let mut body = String::<120>::new();
@@ -85,18 +110,41 @@ impl<'a> Relay<'a> {
             state.as_str()
         )
         .map_err(|_| Error::Request)?;
-        with_timeout(REQUEST_TIMEOUT, self.post(&path, body.as_bytes(), None))
-            .await
-            .map_err(|_| Error::Timeout)??;
-        Ok(())
+        match self
+            .request(&path, body.as_bytes(), Request::Report(state))
+            .await?
+        {
+            Response::Report(outcome) => Ok(outcome),
+            _ => Err(Error::Request),
+        }
     }
 
-    async fn post(
+    pub async fn status(&self, key: Key) -> Result<DeliveryStatus, Error> {
+        let mut path = String::<80>::new();
+        write!(path, "/api/device/jobs/{}/status", key.id()).map_err(|_| Error::Request)?;
+        let mut body = String::<80>::new();
+        write!(body, "{{\"sha256\":\"{}\"}}", key.digest()).map_err(|_| Error::Request)?;
+        match self
+            .request(&path, body.as_bytes(), Request::Status)
+            .await?
+        {
+            Response::Status(status) => Ok(status),
+            _ => Err(Error::Request),
+        }
+    }
+
+    async fn request(
         &self,
         path: &str,
         body: &[u8],
-        claim: Option<(&mut [u8], Instant)>,
-    ) -> Result<Option<Claim>, Error> {
+        request: Request<'_>,
+    ) -> Result<Response, Error> {
+        with_timeout(REQUEST_TIMEOUT, self.post(path, body, request))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn post(&self, path: &str, body: &[u8], request: Request<'_>) -> Result<Response, Error> {
         let ip = *self
             .stack
             .dns_query(self.host, DnsQueryType::A)
@@ -128,7 +176,7 @@ impl<'a> Relay<'a> {
         let mut header = String::<768>::new();
         write!(
             header,
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-Warmpost-Protocol: 2\r\nConnection: close\r\nContent-Length: {}\r\n",
             self.host, self.token, body.len()
         ).map_err(|_| Error::Request)?;
         if !body.is_empty() {
@@ -149,7 +197,7 @@ impl<'a> Relay<'a> {
 
         let mut raw = [0; 4096];
         let mut used = 0;
-        let parsed = loop {
+        loop {
             let n = session.read(&mut raw[used..]).await.map_err(Error::Tls)?;
             if n == 0 {
                 return Err(Error::Headers);
@@ -160,69 +208,122 @@ impl<'a> Relay<'a> {
             match response.parse(&raw[..used]).map_err(|_| Error::Headers)? {
                 httparse::Status::Complete(start) => {
                     let status = response.code.ok_or(Error::Headers)?;
-                    if status == 204 {
-                        return Ok(None);
-                    }
-                    let Some((_, started)) = claim.as_ref() else {
-                        return Err(Error::Status(status));
-                    };
-                    if status != 200 {
-                        return Err(Error::Status(status));
-                    }
-                    break (start, parse_claim(response.headers, *started)?);
+                    let incoming = raw.get(start..used).ok_or(Error::Headers)?;
+                    return read_response(
+                        &mut session,
+                        request,
+                        status,
+                        response.headers,
+                        incoming,
+                    )
+                    .await;
                 }
                 httparse::Status::Partial if used < raw.len() => {}
                 httparse::Status::Partial => return Err(Error::Headers),
             }
-        };
-
-        let (start, metadata) = parsed;
-        let (buffer, _) = claim.ok_or(Error::Request)?;
-        if let Some(len) = metadata.len {
-            let raster = buffer.get_mut(..len).ok_or(Error::Headers)?;
-            let incoming = raw.get(start..used).ok_or(Error::Headers)?;
-            let mut copied = incoming.len();
-            if copied > len {
-                return Err(Error::Headers);
-            }
-            raster[..copied].copy_from_slice(incoming);
-            while copied < len {
-                let n = session
-                    .read(&mut raster[copied..])
-                    .await
-                    .map_err(Error::Tls)?;
-                if n == 0 {
-                    return Err(Error::Headers);
-                }
-                copied += n;
-            }
         }
-        Ok(Some(metadata))
     }
 }
 
-fn parse_claim(headers: &[httparse::Header<'_>], started: Instant) -> Result<Claim, Error> {
-    fn field<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<&'a [u8], Error> {
-        let mut matching = headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case(name));
-        let first = matching.next().ok_or(Error::Headers)?;
-        if matching.next().is_some() {
-            return Err(Error::Headers);
+async fn read_response(
+    session: &mut Session<'_, TcpSocket<'_>>,
+    request: Request<'_>,
+    status: u16,
+    headers: &[httparse::Header<'_>],
+    incoming: &[u8],
+) -> Result<Response, Error> {
+    match (request, status) {
+        (Request::Report(state), _) => {
+            let decision = field(headers, "X-Warmpost-Decision").ok();
+            ReportOutcome::from_status(state, status, decision)
+                .map(Response::Report)
+                .ok_or(Error::Status(status))
         }
-        Ok(first.value)
+        (Request::Claim(..), 204) => Ok(Response::Claim(None)),
+        (Request::Claim(buffer, started), 200) => {
+            let metadata = parse_claim(headers, started)?;
+            if let Some(len) = metadata.len {
+                let raster = buffer.get_mut(..len).ok_or(Error::Headers)?;
+                read_body(session, incoming, raster).await?;
+            }
+            Ok(Response::Claim(Some(metadata)))
+        }
+        (Request::Status, 200) => {
+            let len = number(headers, "Content-Length")?;
+            if !(1..=STATUS_BODY_BYTES as u64).contains(&len)
+                || field(headers, "Content-Type")? != b"application/json"
+                || transfer_encoded(headers)
+            {
+                return Err(Error::Headers);
+            }
+            let mut buffer = [0; STATUS_BODY_BYTES];
+            let body = &mut buffer[..len as usize];
+            read_body(session, incoming, body).await?;
+            let (status, used) =
+                serde_json_core::from_slice::<StatusBody<'_>>(body).map_err(|_| Error::Headers)?;
+            if used != body.len() {
+                return Err(Error::Headers);
+            }
+            DeliveryStatus::parse(status.state, status.attempted, status.claimed)
+                .map(Response::Status)
+                .ok_or(Error::Headers)
+        }
+        _ => Err(Error::Status(status)),
     }
-    let number = |name| -> Result<u64, Error> {
-        let value = field(headers, name)?;
-        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+}
+
+async fn read_body(
+    session: &mut Session<'_, TcpSocket<'_>>,
+    incoming: &[u8],
+    buffer: &mut [u8],
+) -> Result<(), Error> {
+    let mut copied = incoming.len();
+    if copied > buffer.len() {
+        return Err(Error::Headers);
+    }
+    buffer[..copied].copy_from_slice(incoming);
+    while copied < buffer.len() {
+        let n = session
+            .read(&mut buffer[copied..])
+            .await
+            .map_err(Error::Tls)?;
+        if n == 0 {
             return Err(Error::Headers);
         }
-        core::str::from_utf8(value)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or(Error::Headers)
-    };
+        copied += n;
+    }
+    Ok(())
+}
 
+fn field<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<&'a [u8], Error> {
+    let mut matching = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(name));
+    let first = matching.next().ok_or(Error::Headers)?;
+    if matching.next().is_some() {
+        return Err(Error::Headers);
+    }
+    Ok(first.value)
+}
+
+fn number(headers: &[httparse::Header<'_>], name: &str) -> Result<u64, Error> {
+    let value = field(headers, name)?;
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return Err(Error::Headers);
+    }
+    core::str::from_utf8(value)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Headers)
+}
+
+fn transfer_encoded(headers: &[httparse::Header<'_>]) -> bool {
+    headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("Transfer-Encoding"))
+}
+
+fn parse_claim(headers: &[httparse::Header<'_>], started: Instant) -> Result<Claim, Error> {
     let key = Key::parse(
         field(headers, "X-Delivery-Id")?,
         field(headers, "X-Raster-Sha256")?,
@@ -233,8 +334,8 @@ fn parse_claim(headers: &[httparse::Header<'_>], started: Instant) -> Result<Cla
         b"queued" | b"received" => false,
         _ => return Err(Error::Headers),
     };
-    let server_time = number("X-Server-Time")?;
-    let expires = number("X-Expires-At")?;
+    let server_time = number(headers, "X-Server-Time")?;
+    let expires = number(headers, "X-Expires-At")?;
     if server_time > 4_000_000_000 || expires > 4_000_000_000 {
         return Err(Error::Headers);
     }
@@ -242,18 +343,16 @@ fn parse_claim(headers: &[httparse::Header<'_>], started: Instant) -> Result<Cla
     // subtract one second to account for response latency and rounding.
     let seconds_left = expires.saturating_sub(server_time).saturating_sub(1);
     let deadline = started + Duration::from_secs(seconds_left);
-    let height = number("X-Raster-Height").ok();
+    let height = number(headers, "X-Raster-Height").ok();
     let len = height
         .filter(|n| (1..=MAX_ROWS as u64).contains(n))
         .map(|n| n as usize * ROW_BYTES)
-        .filter(|len| number("Content-Length").ok() == Some(*len as u64))
+        .filter(|len| number(headers, "Content-Length").ok() == Some(*len as u64))
         .filter(|_| {
             field(headers, "Content-Type").ok() == Some(b"application/octet-stream")
                 && field(headers, "X-Raster-Version").ok() == Some(b"1")
                 && field(headers, "X-Raster-Width").ok() == Some(b"384")
-                && !headers
-                    .iter()
-                    .any(|header| header.name.eq_ignore_ascii_case("Transfer-Encoding"))
+                && !transfer_encoded(headers)
         });
     Ok(Claim {
         key,
