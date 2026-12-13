@@ -24,7 +24,9 @@ use esp_hal::{
 use esp_println::println;
 use esp_radio::{
     ble::controller::BleConnector,
-    wifi::{Config, ControllerConfig, Interface, WifiController, sta::StationConfig},
+    wifi::{
+        Config, ControllerConfig, Interface, PowerSaveMode, WifiController, sta::StationConfig,
+    },
 };
 use esp_storage::FlashStorage;
 use mbedtls_rs::Tls;
@@ -44,9 +46,15 @@ use crate::{
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+// Reconcile occasionally even if a notification is lost. During normal idle
+// operation the SSE stream carries only small heartbeats, not repeated claims.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+const STREAM_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    // Leave headroom for TLS and BLE without running at the maximum 240 MHz.
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_160MHz));
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 132 * 1024);
 
@@ -112,6 +120,10 @@ async fn main(spawner: Spawner) {
         ControllerConfig::default().with_initial_config(station),
     )
     .expect("configure Wi-Fi");
+    // Stay associated, but let the modem sleep between DTIM beacons.
+    controller
+        .set_power_saving(PowerSaveMode::Minimum)
+        .expect("enable Wi-Fi modem power saving");
     controller
         .set_max_tx_power(80)
         .expect("set Wi-Fi transmit power");
@@ -307,6 +319,15 @@ async fn receive<'stack>(
                 {
                     reconcile(relay, storage, record).await;
                 }
+                match with_timeout(RECONCILE_INTERVAL, relay.wait_for_work()).await {
+                    Ok(Ok(())) | Err(_) => {}
+                    Ok(Err(error)) => {
+                        println!("EVENTS: {error:?}; retrying with a claim");
+                        // Also supports an older relay without the SSE endpoint.
+                        Timer::after(STREAM_RETRY_DELAY).await;
+                    }
+                }
+                continue;
             }
             Err(error) => match error {
                 relay::Error::Status(status) => println!("CLAIM: HTTP {status}"),
