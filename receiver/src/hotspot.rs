@@ -29,6 +29,10 @@ struct Saved {
     password: String<32>,
     suffix: String<6>,
     pending: Option<Pending>,
+    #[serde(default)]
+    setup_token: String<256>,
+    #[serde(default)]
+    setup_claim: String<64>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Pending {
@@ -147,6 +151,8 @@ pub async fn run(
         password: readable_password(rng),
         suffix: random_hex(rng, 3),
         pending: None,
+        setup_token: String::new(),
+        setup_claim: String::new(),
     });
     buf.fill(0);
     // Completed pending data is retained until the next deliberate setup. This
@@ -163,6 +169,19 @@ pub async fn run(
         saved.pending = None;
         changed = true;
     }
+    if saved.setup_token.is_empty() {
+        saved.setup_token = saved
+            .pending
+            .as_ref()
+            .map(|p| p.config.token.clone())
+            .unwrap_or_else(|| random_hex(rng, 32));
+        saved.setup_claim = saved
+            .pending
+            .as_ref()
+            .map(|p| p.code.clone())
+            .unwrap_or_else(|| random_hex(rng, 32));
+        changed = true;
+    }
     if changed {
         save(storage, &saved).expect("save hotspot identity");
     }
@@ -173,6 +192,11 @@ pub async fn run(
         "SETUP WIFI: {} PASSWORD: {} URL: http://192.168.4.1",
         ssid,
         saved.password
+    );
+    esp_println::println!(
+        "SETUP LINK: https://{}/#receiver={}",
+        SETUP_HOST,
+        saved.setup_claim
     );
     let ap = AccessPointConfig::default()
         .with_ssid(ssid.as_str())
@@ -541,10 +565,10 @@ async fn serve(
                 let previous = saved.pending.as_ref().filter(|p| p.pairing);
                 let token = previous
                     .map(|p| p.config.token.clone())
-                    .unwrap_or_else(|| random_hex(rng, 32));
+                    .unwrap_or_else(|| saved.setup_token.clone());
                 let code = previous
                     .map(|p| p.code.clone())
-                    .unwrap_or_else(|| random_hex(rng, 32));
+                    .unwrap_or_else(|| saved.setup_claim.clone());
                 let config = Provisioning {
                     wifi_ssid: input.wifi_ssid,
                     wifi_password: input.wifi_password,
@@ -590,7 +614,10 @@ async fn serve(
                             message = "Could not save setup. Retry the connection.";
                             continue;
                         }
-                        message = "Wi-Fi connected. Reconnect your phone to home Wi-Fi, then choose Continue in Warmpost.";
+                        // The account tab already holds the receiver link. Closing
+                        // the AP lets the phone restore its normal connection.
+                        Timer::after_secs(8).await;
+                        return;
                     }
                     Err(reason) => {
                         message = reason;

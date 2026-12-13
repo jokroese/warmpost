@@ -58,6 +58,7 @@
   let accountName = "";
   let accountId = "";
   let receiverClaim = "";
+  let receiverSetupActive = false;
   function claimedReceiver() { receiverClaim = ""; try { sessionStorage.removeItem("warmpost.receiver-claim"); } catch {} const url = new URL(window.location.href); url.hash = ""; window.history.replaceState(window.history.state, "", url); }
   const sessionEnded = "Your session ended. Sign in again to continue.";
   let inviteToken = "";
@@ -198,6 +199,11 @@
       return;
     }
 
+    receiverSetupActive = Boolean(receiverClaim);
+    try {
+      const setup = JSON.parse(localStorage.getItem(`warmpost.receiver-onboarding.${accountId}`) || "null");
+      receiverSetupActive ||= Boolean(setup?.printer_id && !setup.confirmed);
+    } catch {}
     screen = "signed-in";
     if (moveFocus) {
       await tick();
@@ -663,7 +669,10 @@
       />
     {/key}
   {:else}
-    <ReceiverSetup {api} {accountId} claimCode={receiverClaim} onlinked={refreshPrinters} onclaimed={claimedReceiver} />
+    {#if receiverSetupActive}
+      <ReceiverSetup {api} {accountId} claimCode={receiverClaim} onlinked={refreshPrinters} onclaimed={claimedReceiver} onclose={() => { receiverSetupActive = false; }} />
+    {:else}
+    <button onclick={() => { receiverSetupActive = true; }}>Set up a printer</button>
     <div class="workspace">
       <section aria-labelledby="compose-title">
         <h2 id="compose-title" tabindex="-1" bind:this={composeHeading}>Compose a post</h2>
@@ -874,5 +883,6 @@
         <p role="status">Loading printers…</p>
       {/if}
     </details>
+    {/if}
   {/if}
 </main>
