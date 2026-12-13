@@ -65,6 +65,14 @@ impl Store {
             }
         }
     }
+    pub fn linked_receiver_pairing(&self, account: &str, claim: &str) -> Result<Option<Printer>> {
+        let claim = digest(claim)?;
+        let c = self.connect()?;
+        c.query_row(
+            "SELECT p.* FROM receiver_pairings r JOIN printers p ON p.id=r.printer_id WHERE r.claim_digest=?1 AND p.owner_id=?2 AND p.token_digest=r.token_digest AND p.deleted IS NULL",
+            params![claim, account], Printer::read,
+        ).optional().map_err(Into::into)
+    }
     pub fn claim_receiver_pairing(
         &self,
         account: &str,

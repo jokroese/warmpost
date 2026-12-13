@@ -237,6 +237,10 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/device/setup", post(redeem_receiver_setup))
         .route("/api/device/pair", post(register_receiver_pairing))
         .route("/api/device/pair/status", post(receiver_pairing_status))
+        .route(
+            "/api/receiver-pairings/lookup",
+            post(lookup_receiver_pairing),
+        )
         .route("/api/receiver-pairings/claim", post(claim_receiver_pairing))
         .route("/api/device/claim", post(claim))
         .route("/api/device/events", get(device_events))
@@ -1142,6 +1146,27 @@ async fn claim_receiver_pairing(
         blocking(move || {
             app.store
                 .claim_receiver_pairing(&session.account_id, &code, &name, now())
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookupReceiverPairing {
+    claim: String,
+}
+
+async fn lookup_receiver_pairing(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<Option<store::Printer>>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let LookupReceiverPairing { claim } = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .linked_receiver_pairing(&session.account_id, &claim)
         })
         .await?,
     ))
