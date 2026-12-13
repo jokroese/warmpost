@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Store, invalid, read_raster, social::can_send};
+use super::{Store, invalid, read_raster};
 use crate::{ApiError, Result, render::Raster};
 
 pub(super) const DELIVERY_LIFETIME: i64 = 7 * 24 * 3600;
@@ -19,6 +19,8 @@ pub struct Job {
     pub post_id: Option<String>,
     pub printer_id: String,
     pub printer_name: String,
+    #[serde(default)]
+    pub recipient_name: String,
     pub author_name: String,
     pub created: i64,
     pub expires: i64,
@@ -57,6 +59,7 @@ impl Job {
             },
             printer_id: row.get("printer_id")?,
             printer_name: row.get("printer_name")?,
+            recipient_name: row.get("recipient_name")?,
             author_name: row.get("author_name")?,
             created: row.get("created")?,
             expires: row.get("expires")?,
@@ -94,27 +97,45 @@ fn delete_old_previews(connection: &Connection, now: i64) -> Result<()> {
 fn query_destinations(
     connection: &Connection,
     account: &str,
+    recipient_ids: &[&str],
     printer_ids: &[&str],
     all: bool,
 ) -> Result<Vec<String>> {
+    let mut destinations = Vec::new();
     if all {
         let mut statement = connection.prepare(
-            "SELECT p.id FROM grants g JOIN printers p ON p.id=g.printer_id
+            "SELECT p.id FROM grants g JOIN receiving r ON r.account_id=g.recipient_id
+             JOIN printers p ON p.id=r.printer_id AND p.owner_id=g.recipient_id
              WHERE g.account_id=?1 AND g.allowed=1 AND p.deleted IS NULL ORDER BY p.id",
         )?;
-        return Ok(statement
+        destinations = statement
             .query_map([account], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?);
-    }
-    let mut destinations = Vec::with_capacity(printer_ids.len());
-    for &printer in printer_ids {
-        if !can_send(connection, account, printer)? {
-            return Err(ApiError::conflict(
-                "A selected printer no longer accepts your posts.",
-            ));
+            .collect::<rusqlite::Result<_>>()?;
+    } else {
+        for &recipient in recipient_ids {
+            let printer = connection.query_row(
+                "SELECT p.id FROM receiving r JOIN printers p ON p.id=r.printer_id AND p.owner_id=r.account_id
+                 WHERE r.account_id=?1 AND p.deleted IS NULL AND (r.account_id=?2 OR EXISTS(
+                   SELECT 1 FROM grants g WHERE g.recipient_id=r.account_id AND g.account_id=?2 AND g.allowed=1))",
+                params![recipient,account], |row| row.get::<_,String>(0)).optional()?
+                .ok_or_else(|| ApiError::conflict("A selected person is not currently accepting posts. Refresh your connections."))?;
+            destinations.push(printer);
         }
-        destinations.push(printer.to_owned());
+        // Explicit hardware selection is only for the owner's own test prints.
+        for &printer in printer_ids {
+            let owned: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM printers WHERE id=?1 AND owner_id=?2 AND deleted IS NULL)",
+                params![printer,account], |row| row.get(0))?;
+            if !owned {
+                return Err(ApiError::conflict(
+                    "Choose a person to send to, or one of your own printers to test.",
+                ));
+            }
+            destinations.push(printer.to_owned());
+        }
     }
+    destinations.sort_unstable();
+    destinations.dedup();
     Ok(destinations)
 }
 
@@ -207,6 +228,7 @@ impl Store {
         &self,
         account: &str,
         preview_id: &str,
+        recipient_ids: &[String],
         printer_ids: &[String],
         all: bool,
         idempotency_key: &str,
@@ -217,15 +239,22 @@ impl Store {
         {
             return Err(invalid("A valid submission key is required."));
         }
-        if all && !printer_ids.is_empty() {
-            return Err(invalid("Choose all connections or selected printers."));
+        if all && (!printer_ids.is_empty() || !recipient_ids.is_empty()) {
+            return Err(invalid("Choose all connections or selected recipients."));
         }
+        let mut recipient_ids: Vec<_> = recipient_ids.iter().map(String::as_str).collect();
+        recipient_ids.sort_unstable();
+        recipient_ids.dedup();
         let mut printer_ids: Vec<_> = printer_ids.iter().map(String::as_str).collect();
         printer_ids.sort_unstable();
         printer_ids.dedup();
-        let request = serde_json::to_vec(&(preview_id, all, &printer_ids))
+        let request = serde_json::to_vec(&(preview_id, all, &recipient_ids, &printer_ids))
             .map_err(|_| ApiError::internal())?;
         let request_digest = Sha256::digest(request);
+        let legacy_digest = Sha256::digest(
+            serde_json::to_vec(&(preview_id, all, &printer_ids))
+                .map_err(|_| ApiError::internal())?,
+        );
         self.write(|tx| {
             if let Some((original_digest, submission)) = tx
                 .query_row(
@@ -236,7 +265,9 @@ impl Store {
                 )
                 .optional()?
             {
-                if original_digest != request_digest.as_slice() {
+                if original_digest != request_digest.as_slice()
+                    && !(recipient_ids.is_empty() && original_digest == legacy_digest.as_slice())
+                {
                     return Err(ApiError::conflict(
                         "This submission key was already used for a different post or audience.",
                     ));
@@ -252,10 +283,10 @@ impl Store {
                 return Err(ApiError::missing("Preview not found. Make a new preview."));
             }
 
-            let destinations = query_destinations(tx, account, &printer_ids, all)?;
+            let destinations = query_destinations(tx, account, &recipient_ids, &printer_ids, all)?;
             if destinations.is_empty() {
                 return Err(invalid(
-                    "Choose at least one printer that accepts your posts.",
+                    "Choose someone who has a receiving printer, or test your own printer.",
                 ));
             }
             expire_queue(tx, now)?;

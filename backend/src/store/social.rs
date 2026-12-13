@@ -29,6 +29,35 @@ impl Printer {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Recipient {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+}
+
+impl Recipient {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            available: row.get("available")?,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Receiving {
+    pub printer_id: Option<String>,
+}
+
+fn recipient(connection: &Connection, id: &str) -> Result<Recipient> {
+    connection.query_row(
+        "SELECT a.id, a.name, EXISTS(SELECT 1 FROM receiving r JOIN printers p ON p.id=r.printer_id
+         WHERE r.account_id=a.id AND p.deleted IS NULL) AS available
+         FROM accounts a WHERE a.id=?1", [id], Recipient::read).map_err(Into::into)
+}
+
+#[derive(Debug, Serialize)]
 pub struct Invitation {
     pub id: String,
     pub created: i64,
@@ -57,7 +86,6 @@ pub struct CreatedInvitation {
 
 #[derive(Debug, Serialize)]
 pub struct InvitationView {
-    pub printer_name: String,
     pub owner_name: String,
     pub expires: i64,
 }
@@ -116,7 +144,7 @@ pub(super) fn can_send(connection: &Connection, sender: &str, printer: &str) -> 
                 SELECT 1 FROM printers p WHERE p.id=?1 AND p.deleted IS NULL
                   AND (p.owner_id=?2 OR EXISTS(
                       SELECT 1 FROM grants g
-                      WHERE g.printer_id=p.id AND g.account_id=?2 AND g.allowed=1
+                      WHERE g.recipient_id=p.owner_id AND g.account_id=?2 AND g.allowed=1
                   ))
              )",
             params![printer, sender],
@@ -153,14 +181,47 @@ impl Store {
         token_digest: &[u8; 32],
     ) -> Result<Printer> {
         let name = printer_name(name)?;
-        self.connect()?
-            .query_row(
-                "INSERT INTO printers (id, owner_id, name, token_digest)
-                 VALUES (?1, ?2, ?3, ?4) RETURNING *",
-                params![Uuid::new_v4().to_string(), account, name, token_digest],
-                Printer::read,
-            )
-            .map_err(Into::into)
+        self.write(|tx| {
+            let printer = tx.query_row(
+                "INSERT INTO printers (id, owner_id, name, token_digest) VALUES (?1,?2,?3,?4) RETURNING *",
+                params![Uuid::new_v4().to_string(), account, name, token_digest], Printer::read)?;
+            tx.execute("INSERT INTO receiving (account_id,printer_id) SELECT ?1,?2
+                WHERE (SELECT count(*) FROM printers WHERE owner_id=?1)=1
+                ON CONFLICT(account_id) DO NOTHING",
+                params![account, printer.id])?;
+            Ok(printer)
+        })
+    }
+
+    pub fn receiving(&self, account: &str) -> Result<Receiving> {
+        Ok(Receiving {
+            printer_id: self
+                .connect()?
+                .query_row(
+                    "SELECT printer_id FROM receiving WHERE account_id=?1",
+                    [account],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        })
+    }
+
+    pub fn set_receiving(&self, account: &str, printer: Option<&str>) -> Result<Receiving> {
+        self.write(|tx| {
+            if let Some(printer) = printer {
+                require_owner(tx, account, printer)?;
+                tx.execute(
+                    "INSERT INTO receiving (account_id,printer_id) VALUES (?1,?2)
+                    ON CONFLICT(account_id) DO UPDATE SET printer_id=excluded.printer_id",
+                    params![account, printer],
+                )?;
+            } else {
+                tx.execute("DELETE FROM receiving WHERE account_id=?1", [account])?;
+            }
+            Ok(Receiving {
+                printer_id: printer.map(str::to_owned),
+            })
+        })
     }
 
     pub fn update_printer(
@@ -216,12 +277,7 @@ impl Store {
                 "UPDATE printers SET deleted=?2, token_digest=NULL, enabled=0 WHERE id=?1",
                 params![id, now],
             )?;
-            tx.execute(
-                "UPDATE invitations SET cancelled=?2
-                 WHERE printer_id=?1 AND accepted_by IS NULL AND cancelled IS NULL",
-                params![id, now],
-            )?;
-            tx.execute("UPDATE grants SET allowed=0 WHERE printer_id=?1", [id])?;
+            tx.execute("DELETE FROM receiving WHERE printer_id=?1", [id])?;
             tx.execute(
                 "UPDATE deliveries SET state='cancelled', finished=?2, claimed=0
                  WHERE printer_id=?1 AND state IN ('queued', 'received')",
@@ -231,38 +287,31 @@ impl Store {
         })
     }
 
-    pub fn invitations(&self, account: &str, printer: &str, now: i64) -> Result<Vec<Invitation>> {
+    pub fn invitations(&self, account: &str, now: i64) -> Result<Vec<Invitation>> {
         let connection = self.connect()?;
-        require_owner(&connection, account, printer)?;
         let mut statement = connection.prepare(
             "SELECT id, created, expires, accepted_by IS NOT NULL AS accepted,
                     cancelled IS NOT NULL AS cancelled
-             FROM invitations WHERE printer_id=?1
+             FROM invitations WHERE recipient_id=?1
              ORDER BY (expires>?2 AND accepted_by IS NULL AND cancelled IS NULL) DESC,
                       created DESC, rowid DESC LIMIT 100",
         )?;
         Ok(statement
-            .query_map(params![printer, now], Invitation::read)?
+            .query_map(params![account, now], Invitation::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn create_invitation(
-        &self,
-        account: &str,
-        printer: &str,
-        now: i64,
-    ) -> Result<CreatedInvitation> {
+    pub fn create_invitation(&self, account: &str, now: i64) -> Result<CreatedInvitation> {
         self.write(|tx| {
-            require_owner(tx, account, printer)?;
             let open: i64 = tx.query_row(
                 "SELECT count(*) FROM invitations
-                 WHERE printer_id=?1 AND expires>?2 AND accepted_by IS NULL AND cancelled IS NULL",
-                params![printer, now],
+                 WHERE recipient_id=?1 AND expires>?2 AND accepted_by IS NULL AND cancelled IS NULL",
+                params![account, now],
                 |row| row.get(0),
             )?;
             if open >= 100 {
                 return Err(ApiError::limited(
-                    "This printer has too many open invitations.",
+                    "You have too many open invitations.",
                 ));
             }
             let mut secret = [0; 32];
@@ -271,9 +320,9 @@ impl Store {
             let id = Uuid::new_v4().to_string();
             let expires = now + INVITATION_LIFETIME;
             tx.execute(
-                "INSERT INTO invitations (id, printer_id, token_digest, created, expires)
+                "INSERT INTO invitations (id, recipient_id, token_digest, created, expires)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, printer, Sha256::digest(&token).as_slice(), now, expires],
+                params![id, account, Sha256::digest(&token).as_slice(), now, expires],
             )?;
             Ok(CreatedInvitation {
                 token,
@@ -288,19 +337,12 @@ impl Store {
         })
     }
 
-    pub fn cancel_invitation(
-        &self,
-        account: &str,
-        printer: &str,
-        invite_id: &str,
-        now: i64,
-    ) -> Result<()> {
+    pub fn cancel_invitation(&self, account: &str, invite_id: &str, now: i64) -> Result<()> {
         self.write(|tx| {
-            require_owner(tx, account, printer)?;
             let changed = tx.execute(
                 "UPDATE invitations SET cancelled=coalesce(cancelled,?3)
-                 WHERE id=?1 AND printer_id=?2 AND accepted_by IS NULL",
-                params![invite_id, printer, now],
+                 WHERE id=?1 AND recipient_id=?2 AND accepted_by IS NULL",
+                params![invite_id, account, now],
             )?;
             if changed == 0 {
                 return Err(invitation_missing());
@@ -310,32 +352,19 @@ impl Store {
     }
 
     pub fn inspect_invitation(&self, token: &str, now: i64) -> Result<Option<InvitationView>> {
-        self.connect()?
-            .query_row(
-                "SELECT p.name, a.name, i.expires
-                 FROM invitations i JOIN printers p ON p.id=i.printer_id
-                 JOIN accounts a ON a.id=p.owner_id
-                 WHERE i.token_digest=?1 AND i.expires>?2
-                   AND i.accepted_by IS NULL AND i.cancelled IS NULL AND p.deleted IS NULL",
-                params![Sha256::digest(token).as_slice(), now],
-                |row| {
-                    Ok(InvitationView {
-                        printer_name: row.get(0)?,
-                        owner_name: row.get(1)?,
-                        expires: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        self.connect()?.query_row(
+            "SELECT a.name, i.expires FROM invitations i JOIN accounts a ON a.id=i.recipient_id
+             WHERE i.token_digest=?1 AND i.expires>?2 AND i.accepted_by IS NULL AND i.cancelled IS NULL",
+            params![Sha256::digest(token).as_slice(),now],
+            |row| Ok(InvitationView { owner_name: row.get(0)?, expires: row.get(1)? })).optional().map_err(Into::into)
     }
 
-    pub fn accept_invitation_live(&self, account: &str, token: &str) -> Result<Printer> {
+    pub fn accept_invitation_live(&self, account: &str, token: &str) -> Result<Recipient> {
         self.accept_invitation_with_clock(account, token, crate::now)
     }
 
     #[cfg(test)]
-    pub fn accept_invitation(&self, account: &str, token: &str, now: i64) -> Result<Printer> {
+    pub fn accept_invitation(&self, account: &str, token: &str, now: i64) -> Result<Recipient> {
         self.accept_invitation_with_clock(account, token, || now)
     }
 
@@ -344,20 +373,17 @@ impl Store {
         account: &str,
         token: &str,
         clock: impl FnOnce() -> i64,
-    ) -> Result<Printer> {
+    ) -> Result<Recipient> {
         let digest = Sha256::digest(token);
         self.write(|tx| {
             let now = clock();
-            let (printer, owner, expires, cancelled, accepted_by) = tx
+            let (owner, expires, cancelled, accepted_by) = tx
                 .query_row(
-                    "SELECT p.*, i.expires, i.cancelled IS NOT NULL AS cancelled, i.accepted_by
-                     FROM invitations i JOIN printers p ON p.id=i.printer_id
-                     WHERE i.token_digest=?1 AND p.deleted IS NULL",
+                    "SELECT i.recipient_id, i.expires, i.cancelled IS NOT NULL AS cancelled, i.accepted_by FROM invitations i WHERE i.token_digest=?1",
                     [digest.as_slice()],
                     |row| {
                         Ok((
-                            Printer::read(row)?,
-                            row.get::<_, String>("owner_id")?,
+                            row.get::<_, String>("recipient_id")?,
                             row.get::<_, i64>("expires")?,
                             row.get::<_, bool>("cancelled")?,
                             row.get::<_, Option<String>>("accepted_by")?,
@@ -372,17 +398,18 @@ impl Store {
                     return Err(invitation_missing());
                 }
                 if owner == account {
-                    return Err(ApiError::conflict("This is your own printer invitation."));
+                    return Err(ApiError::conflict("This is your own invitation."));
                 }
                 tx.execute(
-                    "INSERT INTO grants (printer_id, account_id) VALUES (?1, ?2)
-                     ON CONFLICT (printer_id, account_id) DO NOTHING",
-                    params![printer.id, account],
+                    "INSERT INTO grants (recipient_id, account_id) VALUES (?1, ?2)
+                     ON CONFLICT (recipient_id, account_id) DO NOTHING",
+                    params![owner, account],
                 )?;
             }
-            if !can_send(tx, account, &printer.id)? {
+            if !tx.query_row("SELECT allowed FROM grants WHERE recipient_id=?1 AND account_id=?2",
+                params![owner,account], |row| row.get::<_,bool>(0))? {
                 return Err(ApiError::conflict(
-                    "The printer owner has disabled your sending permission.",
+                    "This person has disabled your sending permission.",
                 ));
             }
             if !redeemed_here {
@@ -391,48 +418,45 @@ impl Store {
                     params![digest.as_slice(), account],
                 )?;
             }
-            Ok(printer)
+            recipient(tx, &owner)
         })
     }
 
-    pub fn connections(&self, account: &str) -> Result<Vec<Printer>> {
+    pub fn connections(&self, account: &str) -> Result<Vec<Recipient>> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT p.* FROM grants g JOIN printers p ON p.id=g.printer_id
-             WHERE g.account_id=?1 AND g.allowed=1 AND p.deleted IS NULL
-             ORDER BY p.name COLLATE NOCASE, p.id",
-        )?;
+            "SELECT a.id, a.name, EXISTS(SELECT 1 FROM receiving r JOIN printers p ON p.id=r.printer_id
+             WHERE r.account_id=a.id AND p.deleted IS NULL) AS available
+             FROM grants g JOIN accounts a ON a.id=g.recipient_id
+             WHERE g.account_id=?1 AND g.allowed=1 ORDER BY a.name COLLATE NOCASE,a.id")?;
         Ok(statement
-            .query_map([account], Printer::read)?
+            .query_map([account], Recipient::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn grants(&self, account: &str, printer: &str) -> Result<Vec<Grant>> {
+    pub fn grants(&self, account: &str) -> Result<Vec<Grant>> {
         let connection = self.connect()?;
-        require_owner(&connection, account, printer)?;
         let mut statement = connection.prepare(
             "SELECT g.account_id, a.name, g.allowed
              FROM grants g JOIN accounts a ON a.id=g.account_id
-             WHERE g.printer_id=?1 ORDER BY a.name COLLATE NOCASE, g.account_id",
+             WHERE g.recipient_id=?1 ORDER BY a.name COLLATE NOCASE, g.account_id",
         )?;
         Ok(statement
-            .query_map([printer], Grant::read)?
+            .query_map([account], Grant::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn update_grant(
         &self,
         account: &str,
-        printer: &str,
         sender: &str,
         allowed: bool,
         now: i64,
     ) -> Result<Grant> {
         self.write(|tx| {
-            require_owner(tx, account, printer)?;
             let changed = tx.execute(
-                "UPDATE grants SET allowed=?3 WHERE printer_id=?1 AND account_id=?2",
-                params![printer, sender, allowed],
+                "UPDATE grants SET allowed=?3 WHERE recipient_id=?1 AND account_id=?2",
+                params![account, sender, allowed],
             )?;
             if changed == 0 {
                 return Err(ApiError::missing("Sending permission not found."));
@@ -440,16 +464,16 @@ impl Store {
             if !allowed {
                 tx.execute(
                     "UPDATE deliveries SET state='cancelled', finished=?3, claimed=0
-                     WHERE printer_id=?1 AND state IN ('queued', 'received')
+                     WHERE printer_id IN (SELECT id FROM printers WHERE owner_id=?1) AND state IN ('queued', 'received')
                        AND post_id IN (SELECT id FROM posts WHERE author_id=?2)",
-                    params![printer, sender, now],
+                    params![account, sender, now],
                 )?;
             }
             tx.query_row(
                 "SELECT g.account_id, a.name, g.allowed
                  FROM grants g JOIN accounts a ON a.id=g.account_id
-                 WHERE g.printer_id=?1 AND g.account_id=?2",
-                params![printer, sender],
+                 WHERE g.recipient_id=?1 AND g.account_id=?2",
+                params![account, sender],
                 Grant::read,
             )
             .map_err(Into::into)

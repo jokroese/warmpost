@@ -108,11 +108,11 @@ Wi-Fi and device credentials in plaintext, so treat a provisioned board as
 holding those credentials.
 
 In **Printers**, check **Last receiver contact** for the matching printer.
-Send a test post to that printer and check the paper against the preview.
+Select that printer’s **test my printer** option in the preview, send a post and check the paper. Under **Receive posts**, choose it as **My receiving printer**. Share invitations from this account-level section; your friends send to you and never need to choose your hardware.
 
 ## Rotate a device token
 
-Wait for any active print job to finish if the receiver is still reachable. Rotation also supports replacement hardware: the printer’s connections and receiving settings survive, safe waiting work remains queued, and already authorised or uncertain work is held rather than repeated. The old credential stops working immediately.
+Wait for any active print job to finish if the receiver is still reachable. Rotation also supports replacement hardware: your person-level connections and the printer’s settings survive, safe waiting work remains queued, and already authorised or uncertain work is held rather than repeated. The old credential stops working immediately.
 
 > [!WARNING]
 > Token rotation invalidates the current token immediately. The receiver needs

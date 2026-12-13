@@ -2,7 +2,7 @@
 
 Use one Git-backed **Dockerfile Application**. The image contains a Node service
 for Better Auth and a private Rust server for Warmpost. Accounts are open;
-printer invitations control sending access. Signup and sign-in stay inside
+person-level invitations control sending access. Signup and sign-in stay inside
 Warmpost and use the same emailed code flow.
 
 ## Application settings
@@ -70,6 +70,12 @@ to more users, and ensure the app is reachable only through those proxies. For
 Cloudflare in front of Coolify, include both proxy layers in the trusted chain
 only if that reflects the server’s actual routing.
 
+## Upgrade an existing email-account installation
+
+Schema 3 migrates automatically to schema 4 on startup. Back up the persistent data directory before deployment. This migration preserves accounts, sessions, device credentials, delivery evidence and invitation tokens. Permissions become person-level; a block on any live printer wins when permissions are combined. Unattempted deliveries covered by such a block are cancelled.
+
+An account with exactly one enabled printer receives there automatically. Accounts with several enabled printers choose one under **Receive posts → My receiving printer**. Changing it affects only future posts. Do not reset the email-account data directory for this upgrade.
+
 ## Move from Pocket ID: start fresh
 
 This installation deliberately starts fresh, as agreed. Existing accounts,
@@ -88,7 +94,7 @@ printers, connections and queued jobs are not migrated.
    printer credentials and invitation links belong to the previous installation
    and cannot be reused. See [receiver setup](../receiver/README.md).
 6. Create a fresh invitation and test it with a second email address. Signing in
-   must preserve the invitation; only **Accept invitation** grants sending access.
+   must preserve the invitation; only **Connect and write a post** grants sending access.
 
 Warmpost no longer depends on `id.jobi.is`. You can stop its separate Pocket ID
 service after verifying the new sign-in flow, or use it for other applications.
@@ -129,7 +135,7 @@ cross-site sign-in page.
    is cancelled. Output already authorised cannot be recalled.
 5. Replace a hardware credential. Confirm old credentials fail, connections and
    settings remain, and uncertain work is held for inspection. Delete a printer
-   and check that its token and invitations fail.
+   and check that its token fails while person-level invitations and connections remain. Choose another receiving printer and confirm new posts arrive there.
 6. Redeploy with the same data directory and check accounts, sessions, connections
    and settings persist. Verify expired waiting deliveries do not print.
 

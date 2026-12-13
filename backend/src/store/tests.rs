@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf, sync::Barrier, thread, time::Duration};
 
 use axum::http::StatusCode;
 use chrono::{TimeZone, Utc};
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -59,26 +59,36 @@ fn printer(store: &Store, owner: &Account, token: &str) -> Printer {
         .unwrap()
 }
 
-fn connect(store: &Store, owner: &Account, printer: &Printer, sender: &Account) {
-    let invite = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+fn connect(store: &Store, owner: &Account, _printer: &Printer, sender: &Account) {
+    let invite = store.create_invitation(&owner.id, NOW).unwrap();
     store
         .accept_invitation(&sender.id, &invite.token, NOW)
         .unwrap();
 }
 
 fn send(store: &Store, sender: &Account, printer: &Printer, key: &str) -> String {
+    let owner: String = store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_id FROM printers WHERE id=?1",
+            [&printer.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let recipients = if owner == sender.id {
+        vec![]
+    } else {
+        vec![owner]
+    };
+    let printers = if recipients.is_empty() {
+        vec![printer.id.clone()]
+    } else {
+        vec![]
+    };
     let draft = store.create_preview(&sender.id, raster(), NOW).unwrap();
     store
-        .submit(
-            &sender.id,
-            &draft,
-            std::slice::from_ref(&printer.id),
-            false,
-            key,
-            NOW,
-        )
+        .submit(&sender.id, &draft, &recipients, &printers, false, key, NOW)
         .unwrap()
         .deliveries
         .pop()
@@ -160,7 +170,7 @@ fn identities_and_printers_are_account_scoped() {
     );
     assert_eq!(
         store
-            .submit(&alex.id, &draft, &[device.id], false, "key", NOW)
+            .submit(&alex.id, &draft, &[], &[device.id], false, "key", NOW)
             .unwrap_err()
             .status,
         StatusCode::NOT_FOUND
@@ -174,15 +184,11 @@ fn invitation_redemption_is_atomic_and_never_reenables_a_revoked_grant() {
     let owner = account(&store, "Owner");
     let one = account(&store, "One");
     let two = account(&store, "Two");
-    let printer = printer(&store, &owner, "Desk");
-    let invite = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+    let invite = store.create_invitation(&owner.id, NOW).unwrap();
     let view = store
         .inspect_invitation(&invite.token, NOW)
         .unwrap()
         .unwrap();
-    assert_eq!(view.printer_name, "Desk");
     assert_eq!(view.owner_name, "Owner");
 
     let barrier = Barrier::new(2);
@@ -209,7 +215,7 @@ fn invitation_redemption_is_atomic_and_never_reenables_a_revoked_grant() {
             .accept_invitation(&winner.id, &invite.token, NOW)
             .unwrap()
             .id,
-        printer.id
+        owner.id
     );
     assert!(
         store
@@ -220,11 +226,9 @@ fn invitation_redemption_is_atomic_and_never_reenables_a_revoked_grant() {
     assert!(store.connections(&loser.id).unwrap().is_empty());
     assert_eq!(store.connections(&winner.id).unwrap().len(), 1);
     store
-        .update_grant(&owner.id, &printer.id, &winner.id, false, NOW)
+        .update_grant(&owner.id, &winner.id, false, NOW)
         .unwrap();
-    let replacement = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+    let replacement = store.create_invitation(&owner.id, NOW).unwrap();
     for token in [&invite.token, &replacement.token] {
         assert_eq!(
             store
@@ -242,50 +246,40 @@ fn invitation_redemption_is_atomic_and_never_reenables_a_revoked_grant() {
     );
     assert!(store.connections(&winner.id).unwrap().is_empty());
     store
-        .update_grant(&owner.id, &printer.id, &winner.id, true, NOW)
+        .update_grant(&owner.id, &winner.id, true, NOW)
         .unwrap();
     assert_eq!(
         store
             .accept_invitation(&winner.id, &invite.token, NOW)
             .unwrap()
             .id,
-        printer.id
+        owner.id
     );
     assert_eq!(
         store
             .accept_invitation(&winner.id, &replacement.token, NOW)
             .unwrap()
             .id,
-        printer.id
+        owner.id
     );
     assert_eq!(store.connections(&winner.id).unwrap().len(), 1);
 
-    let stale = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+    let stale = store.create_invitation(&owner.id, NOW).unwrap();
     assert!(
         store
             .accept_invitation(&loser.id, &stale.token, stale.invitation.expires)
             .is_err()
     );
-    let cancelled = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+    let cancelled = store.create_invitation(&owner.id, NOW).unwrap();
     store
-        .cancel_invitation(&owner.id, &printer.id, &cancelled.invitation.id, NOW)
+        .cancel_invitation(&owner.id, &cancelled.invitation.id, NOW)
         .unwrap();
     assert!(
         store
             .accept_invitation(&loser.id, &cancelled.token, NOW)
             .is_err()
     );
-    assert_eq!(
-        store
-            .invitations(&owner.id, &printer.id, NOW)
-            .unwrap()
-            .len(),
-        4
-    );
+    assert_eq!(store.invitations(&owner.id, NOW).unwrap().len(), 4);
 }
 
 #[test]
@@ -307,7 +301,7 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
 
     let draft = store.create_preview(&author.id, raster(), NOW).unwrap();
     let original = store
-        .submit(&author.id, &draft, &[], true, "all", NOW)
+        .submit(&author.id, &draft, &[], &[], true, "all", NOW)
         .unwrap();
     assert_eq!(original.deliveries.len(), 2);
     assert!(
@@ -338,9 +332,7 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
     );
 
     connect(&store, &three, &third, &author);
-    store
-        .update_grant(&two.id, &second.id, &author.id, false, NOW)
-        .unwrap();
+    store.update_grant(&two.id, &author.id, false, NOW).unwrap();
     assert!(
         store
             .recent(&author.id, NOW)
@@ -349,7 +341,7 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
             .any(|job| job.state == "cancelled")
     );
     let retry = store
-        .submit(&author.id, &draft, &[], true, "all", NOW + 10)
+        .submit(&author.id, &draft, &[], &[], true, "all", NOW + 10)
         .unwrap();
     assert_eq!(
         serde_json::to_string(&original).unwrap(),
@@ -357,13 +349,14 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
     );
 
     let explicit_draft = store.create_preview(&author.id, raster(), NOW).unwrap();
-    let bad_targets = [first.id.clone(), second.id];
+    let bad_targets = [one.id.clone(), two.id];
     assert_eq!(
         store
             .submit(
                 &author.id,
                 &explicit_draft,
                 &bad_targets,
+                &[],
                 false,
                 "selected",
                 NOW
@@ -373,25 +366,27 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
         StatusCode::CONFLICT
     );
     assert_eq!(store.recent(&author.id, NOW).unwrap().len(), 2);
-    let targets = [first.id.clone(), third.id.clone(), first.id.clone()];
+    let targets = [one.id.clone(), three.id.clone(), one.id.clone()];
     let explicit = store
         .submit(
             &author.id,
             &explicit_draft,
             &targets,
+            &[],
             false,
             "selected",
             NOW,
         )
         .unwrap();
     assert_eq!(explicit.deliveries.len(), 2);
-    let reordered = [third.id, first.id];
+    let reordered = [three.id, one.id];
     assert!(
         store
             .submit(
                 &author.id,
                 &explicit_draft,
                 &reordered,
+                &[],
                 false,
                 "selected",
                 NOW
@@ -404,6 +399,7 @@ fn audience_freezes_at_submission_and_retries_preserve_original_result() {
                 &author.id,
                 &explicit_draft,
                 &reordered[..1],
+                &[],
                 false,
                 "selected",
                 NOW
@@ -424,7 +420,7 @@ fn expiry_cancels_received_and_prunes_rasters_but_keeps_retry_evidence() {
     let draft = store.create_preview(&owner.id, raster(), NOW).unwrap();
     let targets = [printer.id];
     let submission = store
-        .submit(&owner.id, &draft, &targets, false, "outbox", NOW)
+        .submit(&owner.id, &draft, &[], &targets, false, "outbox", NOW)
         .unwrap();
     let id = &submission.deliveries[0].id;
     let expiry = NOW + 7 * DAY;
@@ -457,7 +453,7 @@ fn expiry_cancels_received_and_prunes_rasters_but_keeps_retry_evidence() {
     );
     assert!(store.raster(&owner.id, &draft, expiry).unwrap().is_none());
     let retry = store
-        .submit(&owner.id, &draft, &targets, false, "outbox", expiry)
+        .submit(&owner.id, &draft, &[], &targets, false, "outbox", expiry)
         .unwrap();
     assert_eq!(retry.deliveries[0].id, *id);
 }
@@ -596,7 +592,7 @@ fn revocation_cancels_received_and_does_not_interrupt_an_authorised_attempt() {
         .report(&device, &cancelled, DIGEST, ReportState::Received, NOW)
         .unwrap();
     store
-        .update_grant(&owner.id, &printer.id, &sender.id, false, NOW)
+        .update_grant(&owner.id, &sender.id, false, NOW)
         .unwrap();
     assert_eq!(
         store
@@ -605,7 +601,7 @@ fn revocation_cancels_received_and_does_not_interrupt_an_authorised_attempt() {
         ReportOutcome::Cancelled
     );
     store
-        .update_grant(&owner.id, &printer.id, &sender.id, true, NOW)
+        .update_grant(&owner.id, &sender.id, true, NOW)
         .unwrap();
     assert!(store.claim(&device, NOW).unwrap().is_none());
 
@@ -618,7 +614,7 @@ fn revocation_cancels_received_and_does_not_interrupt_an_authorised_attempt() {
         .report(&device, &authorised, DIGEST, ReportState::Attempting, NOW)
         .unwrap();
     store
-        .update_grant(&owner.id, &printer.id, &sender.id, false, NOW)
+        .update_grant(&owner.id, &sender.id, false, NOW)
         .unwrap();
     assert!(!store.cancel(&owner.id, &authorised, NOW).unwrap());
     assert!(!store.cancel(&sender.id, &authorised, NOW).unwrap());
@@ -650,9 +646,7 @@ fn replacement_and_removal_keep_attempt_evidence_and_revoke_stale_credentials() 
     let printer = printer(&store, &owner, "Desk");
     let original = store.device_printer("Desk", NOW).unwrap();
     connect(&store, &owner, &printer, &sender);
-    let invite = store
-        .create_invitation(&owner.id, &printer.id, NOW)
-        .unwrap();
+    let invite = store.create_invitation(&owner.id, NOW).unwrap();
     let mut policy = store.printer_policy(&owner.id, &printer.id).unwrap();
     policy.total_limit = Some(5);
     store
@@ -724,9 +718,10 @@ fn replacement_and_removal_keep_attempt_evidence_and_revoke_stale_credentials() 
         store
             .inspect_invitation(&invite.token, NOW)
             .unwrap()
-            .is_none()
+            .is_some()
     );
-    assert!(store.connections(&sender.id).unwrap().is_empty());
+    assert_eq!(store.connections(&sender.id).unwrap().len(), 1);
+    assert!(!store.connections(&sender.id).unwrap()[0].available);
     assert!(store.printers(&owner.id).unwrap().is_empty());
     assert_eq!(
         store
@@ -806,6 +801,7 @@ fn final_gate_samples_time_with_the_write_lock_held() {
             .submit(
                 &owner.id,
                 &draft,
+                &[],
                 std::slice::from_ref(&printer.id),
                 false,
                 "send",
@@ -883,23 +879,32 @@ fn all_owned_uncertain_deliveries_remain_visible_above_the_recent_limit() {
     let incoming_id = send(&store, &other, &incoming, "incoming");
 
     let mut printers = Vec::new();
+    let mut recipient_ids = Vec::new();
+    let mut own_ids = Vec::new();
     for index in 0..51 {
         let own_name = format!("Own {index}");
         let other_name = format!("Other {index}");
         let own = printer(&store, &owner, &own_name);
+        let other = account(&store, &other_name);
         let external = printer(&store, &other, &other_name);
+        recipient_ids.push(other.id.clone());
+        own_ids.push(own.id.clone());
         connect(&store, &other, &external, &owner);
         printers.push((own.id, own_name));
         printers.push((external.id, other_name));
     }
 
     let draft = store.create_preview(&owner.id, raster(), NOW).unwrap();
-    let destinations = printers
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
     let submission = store
-        .submit(&owner.id, &draft, &destinations, false, "fanout", NOW)
+        .submit(
+            &owner.id,
+            &draft,
+            &recipient_ids,
+            &own_ids,
+            false,
+            "fanout",
+            NOW,
+        )
         .unwrap();
     printers.push((incoming.id, incoming.name));
 
@@ -932,6 +937,279 @@ fn all_owned_uncertain_deliveries_remain_visible_above_the_recent_limit() {
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(ids.len(), recent.len());
     assert_eq!(submission.deliveries.len(), 102);
+}
+
+#[test]
+fn person_connection_survives_switching_and_deleting_hardware() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Jo");
+    let sender = account(&store, "Friend");
+    let stranger = account(&store, "Stranger");
+    let invite = store.create_invitation(&owner.id, NOW).unwrap();
+    let connected = store
+        .accept_invitation(&sender.id, &invite.token, NOW)
+        .unwrap();
+    assert_eq!(connected.id, owner.id);
+    assert_eq!(connected.name, "Jo");
+    assert!(!connected.available);
+    assert!(store.connections(&owner.id).unwrap().is_empty());
+    let first = printer(&store, &owner, "Kitchen");
+    let second = printer(&store, &owner, "Studio");
+    assert_eq!(
+        store.receiving(&owner.id).unwrap().printer_id,
+        Some(first.id.clone())
+    );
+    let draft = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    let audience = [owner.id.clone()];
+    let original = store
+        .submit(&sender.id, &draft, &audience, &[], false, "first", NOW)
+        .unwrap();
+    assert_eq!(original.deliveries[0].printer_id, first.id);
+    assert_eq!(original.deliveries[0].recipient_name, "Jo");
+    assert!(store.set_receiving(&stranger.id, Some(&second.id)).is_err());
+    store.set_receiving(&owner.id, Some(&second.id)).unwrap();
+    let retry = store
+        .submit(&sender.id, &draft, &audience, &[], false, "first", NOW)
+        .unwrap();
+    assert_eq!(retry.deliveries[0].id, original.deliveries[0].id);
+    assert_eq!(retry.deliveries[0].printer_id, first.id);
+    let draft = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    assert!(
+        store
+            .submit(
+                &sender.id,
+                &draft,
+                &[],
+                &[first.id.clone()],
+                false,
+                "bypass",
+                NOW
+            )
+            .is_err()
+    );
+    let new = store
+        .submit(&sender.id, &draft, &audience, &[], false, "second", NOW)
+        .unwrap();
+    assert_eq!(new.deliveries[0].printer_id, second.id);
+    // The old queue remains authorised by the person-level permission.
+    let old_device = store.device_printer("Kitchen", NOW).unwrap();
+    assert_eq!(
+        store.claim(&old_device, NOW).unwrap().unwrap().id,
+        original.deliveries[0].id
+    );
+    store
+        .update_grant(&owner.id, &sender.id, false, NOW)
+        .unwrap();
+    assert!(
+        store
+            .recent(&sender.id, NOW)
+            .unwrap()
+            .iter()
+            .all(|job| job.state == "cancelled")
+    );
+    store
+        .update_grant(&owner.id, &sender.id, true, NOW)
+        .unwrap();
+    let pending_invite = store.create_invitation(&owner.id, NOW).unwrap();
+    store.delete_printer(&owner.id, &second.id, NOW).unwrap();
+    assert!(store.receiving(&owner.id).unwrap().printer_id.is_none());
+    assert_eq!(store.connections(&sender.id).unwrap()[0].id, owner.id);
+    assert!(!store.connections(&sender.id).unwrap()[0].available);
+    assert!(
+        store
+            .inspect_invitation(&pending_invite.token, NOW)
+            .unwrap()
+            .is_some()
+    );
+    let draft = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    assert!(
+        store
+            .submit(
+                &sender.id,
+                &draft,
+                &audience,
+                &[],
+                false,
+                "unavailable",
+                NOW
+            )
+            .is_err()
+    );
+    store.set_receiving(&owner.id, Some(&first.id)).unwrap();
+    assert!(
+        store
+            .submit(&sender.id, &draft, &audience, &[], false, "restored", NOW)
+            .is_ok()
+    );
+}
+
+#[test]
+fn all_connections_delivers_once_per_person_and_skips_people_without_a_printer() {
+    let db = Database::new();
+    let store = db.store();
+    let sender = account(&store, "Sender");
+    let owner = account(&store, "Recipient");
+    let waiting = account(&store, "Waiting");
+    let first = printer(&store, &owner, "One");
+    let second = printer(&store, &owner, "Two");
+    for person in [&owner, &waiting] {
+        let invite = store.create_invitation(&person.id, NOW).unwrap();
+        store
+            .accept_invitation(&sender.id, &invite.token, NOW)
+            .unwrap();
+    }
+    store.set_receiving(&owner.id, Some(&second.id)).unwrap();
+    let draft = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    let sent = store
+        .submit(&sender.id, &draft, &[], &[], true, "all", NOW)
+        .unwrap();
+    assert_eq!(sent.deliveries.len(), 1);
+    assert_eq!(sent.deliveries[0].printer_id, second.id);
+    assert_ne!(sent.deliveries[0].printer_id, first.id);
+    assert_eq!(store.connections(&sender.id).unwrap().len(), 2);
+}
+
+#[test]
+fn migration_preserves_accounts_invitations_blocks_and_device_credentials() {
+    let db = Database::new();
+    let old = Connection::open(db.path()).unwrap();
+    old.execute_batch(include_str!("fixtures/schema_v3.sql"))
+        .unwrap();
+    old.pragma_update(None, "user_version", 3).unwrap();
+    old.execute_batch("INSERT INTO accounts VALUES ('owner','issuer','owner','Owner'),
+        ('sender','issuer','sender','Sender'), ('single','issuer','single','Single');
+        INSERT INTO printers(id,owner_id,name) VALUES ('one','owner','One'),('two','owner','Two'),('single-printer','single','Only');
+        INSERT INTO grants VALUES ('one','sender',1),('two','sender',0),('single-printer','sender',1);").unwrap();
+    old.execute(
+        "UPDATE printers SET token_digest=?1 WHERE id='single-printer'",
+        [Sha256::digest("old-device").as_slice()],
+    )
+    .unwrap();
+    let token = "a".repeat(64);
+    old.execute("INSERT INTO invitations(id,printer_id,token_digest,created,expires) VALUES ('invite','one',?1,?2,?3)",
+        params![Sha256::digest(&token).as_slice(), NOW, NOW+DAY]).unwrap();
+    drop(old);
+    let store = db.store();
+    assert_eq!(store.grants("owner").unwrap().len(), 1);
+    assert!(!store.grants("owner").unwrap()[0].allowed);
+    assert!(store.receiving("owner").unwrap().printer_id.is_none());
+    assert_eq!(
+        store.receiving("single").unwrap().printer_id.as_deref(),
+        Some("single-printer")
+    );
+    assert_eq!(store.connections("sender").unwrap()[0].id, "single");
+    assert_eq!(
+        store
+            .inspect_invitation(&token, NOW)
+            .unwrap()
+            .unwrap()
+            .owner_name,
+        "Owner"
+    );
+    assert!(store.accept_invitation("sender", &token, NOW).is_err());
+    assert!(store.device_printer("old-device", NOW).is_ok());
+    assert_eq!(
+        store
+            .connect()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    assert!(
+        store
+            .connect()
+            .unwrap()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query([])
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    assert!(db.store().ready().is_ok());
+}
+
+#[test]
+fn adding_hardware_does_not_override_a_deliberate_receiving_choice() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let first = printer(&store, &owner, "First");
+    store.set_receiving(&owner.id, None).unwrap();
+    let second = printer(&store, &owner, "Second");
+    assert!(store.receiving(&owner.id).unwrap().printer_id.is_none());
+    store.set_receiving(&owner.id, Some(&second.id)).unwrap();
+    store.delete_printer(&owner.id, &first.id, NOW).unwrap();
+    assert_eq!(
+        store.receiving(&owner.id).unwrap().printer_id,
+        Some(second.id)
+    );
+}
+
+#[test]
+fn migration_cancels_newly_blocked_queue_and_preserves_legacy_retry_evidence() {
+    let db = Database::new();
+    let old = Connection::open(db.path()).unwrap();
+    old.execute_batch(include_str!("fixtures/schema_v3.sql"))
+        .unwrap();
+    old.pragma_update(None, "user_version", 3).unwrap();
+    old.execute_batch("INSERT INTO accounts VALUES ('owner','issuer','owner','Owner'),('sender','issuer','sender','Sender');
+        INSERT INTO printers(id,owner_id,name) VALUES ('one','owner','One'),('two','owner','Two');
+        INSERT INTO grants VALUES ('one','sender',1),('two','sender',0);").unwrap();
+    let legacy = serde_json::json!({"post_id":"post", "deliveries":[{
+        "id":"delivery", "post_id":"post", "printer_id":"one", "printer_name":"One",
+        "author_name":"Sender", "created":NOW, "expires":NOW+DAY, "state":"queued",
+        "detail":"", "can_cancel":true, "can_resolve":false
+    }]});
+    let digest = Sha256::digest(serde_json::to_vec(&("post", false, vec!["one"])).unwrap());
+    old.execute("INSERT INTO posts(id,author_id,created,height,sha256,raster,idempotency_key,request_digest,submission)
+        VALUES ('post','sender',?1,1,?2,?3,'old-key',?4,?5)",
+        params![NOW,DIGEST,raster().bytes,digest.as_slice(),legacy.to_string()]).unwrap();
+    old.execute("INSERT INTO deliveries(id,post_id,printer_id,created,expires,state) VALUES ('delivery','post','one',?1,?2,'queued')",
+        params![NOW,NOW+DAY]).unwrap();
+    drop(old);
+    let store = db.store();
+    assert_eq!(store.recent("sender", NOW).unwrap()[0].state, "cancelled");
+    let retry = store
+        .submit(
+            "sender",
+            "post",
+            &[],
+            &["one".into()],
+            false,
+            "old-key",
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(retry.deliveries.len(), 1);
+    assert_eq!(retry.deliveries[0].id, "delivery");
+    assert_eq!(retry.deliveries[0].state, "queued"); // Original submission receipt, not a fresh delivery.
+    assert!(
+        store
+            .submit(
+                "sender",
+                "post",
+                &["owner".into()],
+                &[],
+                false,
+                "old-key",
+                NOW
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM deliveries", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -996,6 +1274,7 @@ fn event_readiness_rechecks_schedule_and_rate_limit_expiry() {
             .submit(
                 &owner.id,
                 &draft,
+                &[],
                 std::slice::from_ref(&printer.id),
                 false,
                 key,

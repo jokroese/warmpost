@@ -4,19 +4,19 @@ Warmpost lets connected people send text and images that print automatically. Ea
 
 ## Accounts and printer ownership
 
-Accounts are open; invitations restrict access to each printer. Better Auth manages email-code signup and sign-in inside Warmpost. Verifying a code confirms the email address and starts a session; new users then add their name. Warmpost identifies accounts by the authentication service’s stable user ID, never by email address.
+Accounts are open; invitations establish who may send to each person. Better Auth manages email-code signup and sign-in inside Warmpost. Verifying a code confirms the email address and starts a session; new users then add their name. Warmpost identifies accounts by the authentication service’s stable user ID, never by email address.
 
-A printer belongs to one account and has a stable destination identity. Replacing hardware rotates its credential while preserving settings and connections. Deleting a printer revokes its credentials, invitations and connections and cancels work that has not been authorised to print. A later registration is a new destination.
+The lasting recipient is a person, identified by their account. A printer belongs to one account. Each person may choose one receiving printer, or none. Changing this selection routes new posts without changing connections; earlier deliveries remain fixed to their original printer. Deleting a printer revokes its device credential, cancels unattempted work and clears its receiving selection, but preserves the person’s invitations and connections. Rotating a credential replaces hardware while preserving the printer’s settings and safe queue.
 
 ## 1. Connection
 
 ### Purpose
 
-Establish which accounts may send to a particular printer through an invitation.
+Establish which accounts may send to a particular person through an invitation.
 
 ### Operational principle
 
-A printer owner shares an invitation through another channel. Another person signs in and explicitly accepts. That account may then send to the inviting printer. The owner controls its receiving permissions.
+A person shares an invitation through another channel. Another person signs in and explicitly accepts. That account may then send to the inviting person. The recipient controls who may send to them.
 
 ### State
 
@@ -30,11 +30,12 @@ Create invitation, accept, cancel invitation, stop receiving, allow receiving ag
 
 ### Rules
 
-- Accepting an invitation grants only the accepting account permission to send to the inviting printer.
-- A reciprocal connection requires a separate invitation to the other printer.
-- An owner may stop receiving from an account and later allow it again. Accepting an old invitation cannot restore revoked permission.
+- Accepting an invitation grants only the accepting account permission to send to the inviting person.
+- A reciprocal connection requires a separate invitation to the other person.
+- A person may stop receiving from an account and later allow it again. Accepting an old invitation cannot restore revoked permission.
 - Knowing someone’s identity does not grant sending permission.
-- Connections originate through shared links or QR codes.
+- Connections originate through shared links or QR codes. Neither person needs to own a printer to connect.
+- A person with no receiving printer stays connected but cannot receive new posts.
 - Invitations are single-use and expire after seven days.
 
 ## 2. Sending
@@ -65,8 +66,10 @@ Compose, select audience, preview, send, accept delivery, expire undelivered con
 
 - A post contains text, images or drawings.
 - "Selected connections" and "All connections" use the same sending operation.
-- “All connections” selects everyone currently permitting posts from the author.
-- The eligible audience is resolved and fixed when Send is pressed. Later connections do not receive earlier posts.
+- “All connections” selects everyone currently permitting posts from the author who has a receiving printer.
+- The eligible audience and each recipient’s receiving printer are resolved atomically and fixed when Send is pressed. Later connections and printer changes do not affect earlier posts.
+- Each person receives one delivery, even if they own several printers. Explicit hardware selection is reserved for the author’s own test prints.
+- An offline, disabled or paused receiving printer can still queue posts. A missing receiving printer cannot.
 - Recipients receive separate copies and cannot see the other recipients.
 - Selecting several people creates no persistent group.
 - Delivery outcomes are independent for each recipient.
@@ -120,9 +123,9 @@ Warmpost coordinates the concepts without making them intrinsic dependencies of 
 
 | Event                        | Application behaviour                                                                                |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Invitation accepted          | Grant the accepting account permission to send to the inviting printer.                            |
+| Invitation accepted          | Grant the accepting account permission to send to the inviting person.                            |
 | Audience picker opened       | Offer connections currently permitting posts from the author.                                        |
-| Send pressed                 | Resolve and freeze the eligible recipient set; create independent deliveries.                        |
+| Send pressed                 | Resolve and freeze the eligible people and their receiving printers; create independent deliveries.                        |
 | Delivery accepted            | Queue content for automatic printing with an expiry.                                                 |
 | Printing conditions change   | Reconsider pending jobs against permission, schedule, readiness and rate limits.                     |
 | A job becomes eligible       | Attempt printing without requiring recipient approval.                                               |

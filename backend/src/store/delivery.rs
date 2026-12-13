@@ -223,7 +223,7 @@ impl Store {
                  JOIN printers printer ON printer.id=d.printer_id
                  WHERE d.printer_id=?1 AND d.state='queued'
                    AND (p.author_id=printer.owner_id OR EXISTS(
-                       SELECT 1 FROM grants g WHERE g.printer_id=d.printer_id
+                       SELECT 1 FROM grants g WHERE g.recipient_id=printer.owner_id
                          AND g.account_id=p.author_id AND g.allowed=1
                    ))
                  ORDER BY d.rowid",
@@ -285,7 +285,7 @@ impl Store {
              JOIN printers printer ON printer.id=d.printer_id
              WHERE d.printer_id=?1 AND d.state='queued' AND d.expires>?2
                AND (p.author_id=printer.owner_id OR EXISTS(
-                   SELECT 1 FROM grants g WHERE g.printer_id=d.printer_id
+                   SELECT 1 FROM grants g WHERE g.recipient_id=printer.owner_id
                      AND g.account_id=p.author_id AND g.allowed=1
                ))
              ORDER BY d.rowid",
