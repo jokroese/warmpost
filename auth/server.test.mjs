@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { resendSender } from './mail.mjs';
+import { deliveryDiagnostic, resendSender } from './mail.mjs';
 import { readConfig, startAuthService } from './server.mjs';
 
 const origin = 'https://post.example';
@@ -335,4 +335,23 @@ test('config requires an origin, auth secret and provider configuration', () => 
   assert.throws(() => readConfig({ ...configEnv, WARMPOST_BACKEND_URL: 'http://example.test:8001' }), /loopback origin/);
   assert.throws(() => readConfig({ ...configEnv, WARMPOST_TRUSTED_PROXIES: '0.0.0.0/0' }), /CIDR ranges/);
   assert.doesNotThrow(() => readConfig({ ...configEnv, WARMPOST_TRUSTED_PROXIES: '127.0.0.1, fd00::/64' }));
+});
+
+
+test('delivery diagnostics expose status and known network failures without sensitive details', async () => {
+  for (const [fetchEmail, expected] of [
+    [async () => new Response('private response and recipient', { status: 403 }), /HTTP 403/],
+    [async () => { throw new DOMException('private timeout details', 'TimeoutError'); }, /timed out/],
+    [async () => { throw new Error('private connection details', { cause: { code: 'ENOTFOUND' } }); }, /ENOTFOUND/],
+    [async () => { throw new Error('secret', { cause: { code: 'private value' } }); }, /connection failed/],
+  ]) {
+    const sender = resendSender({ apiKey: 'secret', emailFrom: 'private sender', fetchEmail });
+    await assert.rejects(sender({ email: 'private recipient', otp: '123456' }), error => {
+      const diagnostic = deliveryDiagnostic(error);
+      assert.match(diagnostic, expected);
+      assert.doesNotMatch(diagnostic, /private|secret|123456/);
+      return true;
+    });
+  }
+  assert.equal(deliveryDiagnostic(new Error('secret')), 'Unknown delivery failure.');
 });

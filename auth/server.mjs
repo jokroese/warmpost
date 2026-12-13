@@ -12,7 +12,7 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { emailOTP } from 'better-auth/plugins';
 import proxyAddr from 'proxy-addr';
 import { clientAddress, isLoopback, json, proxyRequest, readBody, requestHeaders } from './http.mjs';
-import { resendSender } from './mail.mjs';
+import { deliveryDiagnostic, resendSender } from './mail.mjs';
 
 const sendOtpPath = '/api/auth/email-otp/send-verification-otp';
 const signInPath = '/api/auth/sign-in/email-otp';
@@ -215,9 +215,9 @@ export async function startAuthService(config = readConfig(), { sendEmail = rese
         async sendVerificationOTP({ email, otp }) {
           // Better Auth awaits this callback but converts a rejection to success.
           try { await sendEmail({ email, otp }); }
-          catch {
+          catch (error) {
             delivery.getStore().failed = true;
-            console.error('Sign-in email delivery failed.');
+            console.error('Sign-in email delivery failed.', deliveryDiagnostic(error));
           }
         },
       })],
