@@ -37,13 +37,13 @@ mise run serve
 
 Open <http://localhost:8000>. The Node service owns authentication and starts the Rust server on a private loopback port. Both use the same public origin; the browser never leaves Warmpost. The launch command uses the built frontend. For a no-email UX trial, use the isolated prototype below instead.
 
-Existing email-account installations upgrade automatically from database schema 3 to 4. Invitations and permissions move to their owners; a block on any live printer takes precedence when permissions are combined. Accounts with exactly one enabled printer receive there automatically; other existing accounts must choose a receiving printer. Migration preserves accounts, hardware credentials and delivery evidence. Older installations from before email accounts still require a fresh data directory. Accounts and sessions live in `auth.sqlite`; printers, connections and deliveries live in `hosted.sqlite3`. Both belong to the same persistent data directory.
+Existing email-account installations upgrade automatically from database schema 3 through 6. Invitations and permissions move to their owners; a block on any live printer takes precedence when permissions are combined. Accounts with exactly one enabled printer receive there automatically; other existing accounts must choose a receiving printer. Migration preserves accounts, hardware credentials and delivery evidence. Older installations from before email accounts still require a fresh data directory. Accounts and sessions live in `auth.sqlite`; printers, connections and deliveries live in `hosted.sqlite3`. Both belong to the same persistent data directory.
 
 ## Printers and receivers
 
-1. Sign in, open **Printers**, enter a name and select **Add printer**.
-2. Copy its one-time device token into the receiver's private USB provisioning JSON. Use one receiver per printer. See [receiver setup](receiver/README.md).
-3. Select your own printer in the preview to send a test and check the paper.
+1. Join your pre-flashed receiver’s Wi-Fi using its setup card or QR, then open `http://192.168.4.1` on your phone.
+2. Choose home Wi-Fi and a nearby printer. Once connected, switch your phone back to home Wi-Fi and select **Continue in Warmpost**. Sign in, name the printer and link it to your account. No setup key needs to be copied. See [receiver setup](receiver/README.md).
+3. Select **Send test print** and confirm the paper. Use one receiver per printer.
 4. Under **Receive posts**, choose **My receiving printer**, then **Create invitation**. Your first printer is selected automatically. Adding further printers never changes your selection, including a deliberate choice not to receive.
 5. Share the link or QR privately. Your friend signs in, explicitly connects and writes their first post to you. They do not need a printer.
 

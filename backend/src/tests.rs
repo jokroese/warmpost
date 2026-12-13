@@ -1070,3 +1070,173 @@ async fn device_events_close_when_the_token_is_revoked() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn receiver_setup_routes_require_owner_session_csrf_and_device_protocol() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let (_, cookie, csrf) = dir.account("Owner");
+    let (_, other, other_csrf) = dir.account("Other");
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", csrf.as_str()),
+    ];
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/receiver-setups",
+            Some(json!({"name":"Kitchen"})),
+            &[]
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/receiver-setups",
+            Some(json!({"name":"Kitchen"})),
+            &[("cookie", cookie.as_str())]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = request(
+        &app,
+        "POST",
+        "/api/receiver-setups",
+        Some(json!({"name":"Kitchen"})),
+        &headers,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let setup = response_json(response).await;
+    let path = format!("/api/receiver-setups/{}", setup["id"].as_str().unwrap());
+    assert_eq!(
+        request(&app, "GET", &path, None, &[("cookie", other.as_str())])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(
+            &app,
+            "DELETE",
+            &path,
+            None,
+            &[
+                ("cookie", other.as_str()),
+                ("origin", ORIGIN),
+                ("x-csrf-token", other_csrf.as_str())
+            ]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let status = response_json(request(&app, "GET", &path, None, &headers).await).await;
+    assert!(status.get("code").is_none());
+    assert_eq!(status["state"], "waiting");
+    let payload = json!({"code":setup["code"],"token":"a".repeat(64)});
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/device/setup",
+            Some(payload.clone()),
+            &[]
+        )
+        .await
+        .status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
+    let linked = request(
+        &app,
+        "POST",
+        "/api/device/setup",
+        Some(payload),
+        &[("x-warmpost-protocol", "2")],
+    )
+    .await;
+    assert_eq!(linked.status(), StatusCode::OK);
+    let printer = response_json(linked).await;
+    assert!(printer.get("token").is_none());
+    let status = response_json(request(&app, "GET", &path, None, &headers).await).await;
+    assert_eq!(status["state"], "linked");
+    assert_eq!(status["printer_id"], printer["id"]);
+    assert!(dir.store().device_printer(&"a".repeat(64), now()).is_ok());
+}
+
+#[tokio::test]
+async fn pairing_link_claim_requires_session_and_csrf() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let (_, cookie, csrf) = dir.account("Owner");
+    let token = "a".repeat(64);
+    let claim = "b".repeat(64);
+    let bearer = format!("Bearer {token}");
+    let device = [
+        ("authorization", bearer.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            "/api/device/pair",
+            Some(json!({"claim":claim})),
+            &device
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "POST", "/api/device/pair/status", None, &device)
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let path = "/api/receiver-pairings/claim";
+    let body = Some(json!({"name":"Desk", "claim":claim}));
+    assert_eq!(
+        request(&app, "POST", &path, body.clone(), &[])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &path,
+            body.clone(),
+            &[("cookie", cookie.as_str())]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = request(
+        &app,
+        "POST",
+        &path,
+        body,
+        &[
+            ("cookie", cookie.as_str()),
+            ("origin", ORIGIN),
+            ("x-csrf-token", csrf.as_str()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response_json(response).await.get("token").is_none());
+    let ready = request(&app, "POST", "/api/device/pair/status", None, &device).await;
+    assert_eq!(ready.status(), StatusCode::OK);
+    assert_eq!(ready.headers().get("x-warmpost-pairing").unwrap(), "linked");
+}

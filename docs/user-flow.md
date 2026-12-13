@@ -6,8 +6,10 @@ The lasting recipient is a person. Owning a printer is optional for sending and 
 flowchart TD
     Account["Create an account or sign in<br/>Verified email code; new users add a name"]
     Account --> Compose["Write a post"]
-    Account --> Setup["Add and provision a printer over USB"]
-    Setup --> Test["Send a test to your own printer<br/>Check the paper"]
+    Setup["Join receiver Wi-Fi<br/>Choose home Wi-Fi and printer"] --> Continue["Reconnect phone to home Wi-Fi<br/>Continue in Warmpost"]
+    Continue --> Account
+    Account --> Link["Name and link the receiver"]
+    Link --> Test["Send a test to your own printer<br/>Check the paper"]
     Test --> Receiving["Choose your receiving printer"]
     Account --> Invite["Receive posts: share a private invitation link or QR"]
     Invite --> Accept["Friend signs in and explicitly connects"]

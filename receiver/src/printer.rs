@@ -457,3 +457,96 @@ async fn observe(
     }
     Ok(())
 }
+
+#[derive(Clone, serde::Serialize)]
+pub struct NearbyPrinter {
+    pub mac: heapless::String<17>,
+    pub address_type: &'static str,
+    pub name: heapless::String<32>,
+}
+
+pub async fn discover_nearby(
+    bt: &mut esp_hal::peripherals::BT<'static>,
+    address: [u8; 6],
+) -> Vec<NearbyPrinter, 16> {
+    use core::fmt::Write;
+    struct Found(RefCell<Vec<NearbyPrinter, 16>>);
+    impl EventHandler for Found {
+        fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
+            for report in reports.flatten() {
+                let mut name = "";
+                let mut service = false;
+                let mut data = report.data;
+                while let Some((&len, rest)) = data.split_first() {
+                    let Some((field, tail)) = rest.split_at_checked(usize::from(len)) else {
+                        break;
+                    };
+                    match field.split_first() {
+                        Some((0x08 | 0x09, value)) => {
+                            name = core::str::from_utf8(value).unwrap_or("")
+                        }
+                        Some((0x02 | 0x03, value)) => {
+                            service |= value
+                                .chunks_exact(2)
+                                .any(|u| u == [0x30, 0xaf] || u == [0x00, 0xae])
+                        }
+                        _ => {}
+                    }
+                    data = tail;
+                }
+                // Supported PD01 family only; do not offer every nearby BLE device.
+                if !service && !name.starts_with("PD01") {
+                    continue;
+                }
+                let address = Address {
+                    kind: report.addr_kind,
+                    addr: report.addr,
+                };
+                let mut mac = heapless::String::new();
+                let _ = write!(mac, "{address}");
+                let address_type = if address.kind == AddrKind::PUBLIC {
+                    "public"
+                } else {
+                    "random"
+                };
+                let mut found = self.0.borrow_mut();
+                if found
+                    .iter()
+                    .any(|p| p.mac == mac && p.address_type == address_type)
+                {
+                    continue;
+                }
+                let name = heapless::String::try_from(name)
+                    .unwrap_or_else(|_| heapless::String::try_from("Thermal printer").unwrap());
+                let _ = found.push(NearbyPrinter {
+                    mac,
+                    address_type,
+                    name,
+                });
+            }
+        }
+    }
+    let Ok(connector) = BleConnector::new(bt.reborrow(), Default::default()) else {
+        return Vec::new();
+    };
+    let ble: Ble<'_> = ExternalController::new(connector);
+    let mut resources = HostResources::<DefaultPacketPool, 1, 2>::new();
+    let bluetooth =
+        trouble_host::new(ble, &mut resources).set_random_address(Address::random(address));
+    let Host {
+        central,
+        mut runner,
+        ..
+    } = bluetooth.build();
+    let mut scanner = Scanner::new(central);
+    let found = Found(RefCell::new(Vec::new()));
+    let scan = async {
+        let mut config = ScanConfig::default();
+        config.active = true;
+        if let Ok(_session) = scanner.scan(&config).await {
+            Timer::after_secs(8).await;
+        }
+    };
+    let _ = select(runner.run_with_handler(&found), scan).await;
+    found.0.into_inner()
+}

@@ -2,6 +2,7 @@
 #![no_main]
 
 mod clock;
+mod hotspot;
 mod printer;
 mod provision;
 mod radio_power;
@@ -76,7 +77,39 @@ async fn main(spawner: Spawner) {
     let (rx, _) = UsbSerialJtag::new(peripherals.USB_DEVICE)
         .into_async()
         .split();
-    let selected = provision::read(rx, &mut storage).await;
+    let mut setup_button = esp_hal::gpio::Input::new(
+        peripherals.GPIO0,
+        esp_hal::gpio::InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
+    );
+    let awaiting_claim = hotspot::awaiting_claim(&mut storage);
+    let selected = if hotspot::pending(&mut storage) {
+        provision::Selected::Setup
+    } else {
+        match embassy_futures::select::select(
+            async {
+                if let Some(config) = awaiting_claim.clone() {
+                    Timer::after_secs(5).await;
+                    provision::Selected::Run(config)
+                } else {
+                    provision::read(rx, &mut storage).await
+                }
+            },
+            async {
+                loop {
+                    setup_button.wait_for_low().await;
+                    Timer::after_secs(2).await;
+                    if setup_button.is_low() {
+                        break;
+                    }
+                }
+            },
+        )
+        .await
+        {
+            embassy_futures::select::Either::First(selected) => selected,
+            embassy_futures::select::Either::Second(()) => provision::Selected::Setup,
+        }
+    };
     let _entropy = TrngSource::new(peripherals.RNG, peripherals.ADC1);
     let entropy = Trng::try_new().expect("initialise hardware entropy");
     let mut address = [0; 6];
@@ -86,6 +119,9 @@ async fn main(spawner: Spawner) {
     let mut bt = peripherals.BT;
     let config = match selected {
         provision::Selected::Run(config) => config,
+        provision::Selected::Setup => {
+            hotspot::run(peripherals.WIFI, &mut bt, address, &mut storage, &entropy).await
+        }
         provision::Selected::Scan => {
             {
                 let ble: printer::Ble<'_> = ExternalController::new(
@@ -155,6 +191,20 @@ async fn main(spawner: Spawner) {
     let tls = Tls::new(TLS_ENTROPY.init(entropy)).expect("initialise TLS");
     let relay = Relay::new(stack, tls.reference(), &config.host, &config.token);
 
+    if awaiting_claim
+        .as_ref()
+        .is_some_and(|p| p.token == config.token)
+    {
+        println!("SETUP: waiting for account confirmation");
+        loop {
+            if matches!(relay.pairing_ready().await, Ok(true))
+                && hotspot::activate(&mut storage, &config).is_ok()
+            {
+                break;
+            }
+            Timer::after_secs(5).await;
+        }
+    }
     println!("READY: verified HTTPS required for {}", config.host);
     #[cfg(feature = "ble-lifecycle-test")]
     {

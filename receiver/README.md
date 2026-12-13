@@ -1,5 +1,29 @@
 # ESP32-S3 receiver experiment
 
+## Phone setup
+
+Pre-flashed receivers support a protected Wi-Fi hotspot and a local setup page.
+Join the receiver's Wi-Fi using its setup card or QR code and open
+`http://192.168.4.1`. Choose home Wi-Fi and a nearby supported printer. After the
+receiver connects, switch the phone back to home Wi-Fi and tap **Continue in
+Warmpost**. Sign in, name the printer, link it to the account and confirm a test
+print. No setup key needs to be copied or entered.
+
+The ESP32-S3 supports 2.4 GHz Wi-Fi only. The setup page labels this limitation,
+scans up to 48 access points with a longer dwell time and offers manual entry
+for hidden network names. Networks sharing an SSID are listed once.
+
+For an already configured receiver, press and release RESET, then hold BOOT for
+2 seconds within the first 5 seconds. Do not hold BOOT while pressing RESET.
+Failed setup retains the active configuration; use **Change details** to correct
+Wi-Fi credentials or **Retry saved setup** after an internet interruption.
+
+See [hotspot setup](../docs/receiver-hotspot-setup.md) for the linking protocol,
+recovery behaviour, setup-card preparation and verification status.
+The USB instructions below are for firmware installation and development.
+
+
+
 This receiver waits for work from one provisioned Warmpost relay and transmits accepted
 384-dot raster v1 deliveries to one configured PD01 over BLE. Use one receiver
 per printer. The firmware uses `no_std` Rust, esp-hal, esp-radio, Embassy,
