@@ -242,6 +242,65 @@ impl Store {
         })
     }
 
+    /// Return whether a claim would currently return a delivery, without changing queue state.
+    pub fn has_claimable_delivery(&self, device: &DevicePrinter, now: i64) -> Result<bool> {
+        let connection = self.connect()?;
+        device.verify(&connection)?;
+
+        // An authorised attempt must always be reconciled, even when the current policy would
+        // prevent starting a new print. `claim` returns this record before checking admission.
+        let attempting: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries
+                           WHERE printer_id=?1 AND claimed=1 AND state='attempting')",
+            [&device.id],
+            |row| row.get(0),
+        )?;
+        if attempting {
+            return Ok(true);
+        }
+
+        let Some(admission) = Admission::read(&connection, &device.id, now)? else {
+            return Ok(false);
+        };
+
+        // A claimed, received delivery is returned by `claim` when its sender remains permitted
+        // and policy admission still allows that sender.
+        let mut received = connection.prepare(
+            "SELECT p.author_id FROM deliveries d JOIN posts p ON p.id=d.post_id
+             WHERE d.printer_id=?1 AND d.claimed=1 AND d.state='received' AND d.expires>?2",
+        )?;
+        for author in received.query_map(params![device.id, now], |row| row.get::<_, String>(0))? {
+            let author = author?;
+            if can_send(&connection, &author, &device.id)? && admission.allows_sender(&author) {
+                return Ok(true);
+            }
+        }
+
+        // Match the candidate ordering and permission filter in `claim`; policy limits are
+        // evaluated by the same Admission snapshot above. Expired queue entries are ignored just
+        // as they would be after `claim` runs its expiry update.
+        let mut candidates = connection.prepare(
+            "SELECT d.id, p.author_id FROM deliveries d
+             JOIN posts p ON p.id=d.post_id
+             JOIN printers printer ON printer.id=d.printer_id
+             WHERE d.printer_id=?1 AND d.state='queued' AND d.expires>?2
+               AND (p.author_id=printer.owner_id OR EXISTS(
+                   SELECT 1 FROM grants g WHERE g.recipient_id=printer.owner_id
+                     AND g.account_id=p.author_id AND g.allowed=1
+               ))
+             ORDER BY d.rowid",
+        )?;
+        for candidate in candidates.query_map(params![device.id, now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (_, author) = candidate?;
+            if can_send(&connection, &author, &device.id)? && admission.allows_sender(&author) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn delivery_state(
         &self,
         device: &DevicePrinter,

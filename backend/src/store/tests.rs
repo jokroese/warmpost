@@ -1211,3 +1211,112 @@ fn migration_cancels_newly_blocked_queue_and_preserves_legacy_retry_evidence() {
         1
     );
 }
+
+#[test]
+fn event_readiness_tracks_eligibility_without_claiming_work() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let printer = printer(&store, &owner, "Desk");
+    let device = store.device_printer("Desk", NOW).unwrap();
+
+    assert!(!store.has_claimable_delivery(&device, NOW).unwrap());
+    let id = send(&store, &owner, &printer, "event-ready");
+    assert!(store.has_claimable_delivery(&device, NOW).unwrap());
+
+    // Readiness is a hint, not a reservation: the normal claim path still owns the transition.
+    let connection = store.connect().unwrap();
+    let claimed: bool = connection
+        .query_row("SELECT claimed FROM deliveries WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(!claimed);
+
+    let mut policy = store.printer_policy(&owner.id, &printer.id).unwrap();
+    policy.paused = true;
+    store
+        .update_printer_policy(&owner.id, &printer.id, &policy)
+        .unwrap();
+    assert!(!store.has_claimable_delivery(&device, NOW).unwrap());
+
+    // A revocation is observed by the read-only event check and stops further notifications.
+    store.delete_printer(&owner.id, &printer.id, NOW).unwrap();
+    assert!(store.has_claimable_delivery(&device, NOW).is_err());
+}
+
+#[test]
+fn event_readiness_rechecks_schedule_and_rate_limit_expiry() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let printer = printer(&store, &owner, "Desk");
+    let mut policy = store.printer_policy(&owner.id, &printer.id).unwrap();
+    policy.windows = [6, 0]
+        .into_iter()
+        .map(|weekday| PrintWindow {
+            weekday,
+            start_minute: 22 * 60,
+            end_minute: 23 * 60,
+        })
+        .collect();
+    policy.per_sender_limit = Some(1);
+    store
+        .update_printer_policy(&owner.id, &printer.id, &policy)
+        .unwrap();
+
+    let before_window = utc(1, 4, 21, 59);
+    let opening = utc(1, 4, 22, 0);
+    let device = store.device_printer("Desk", before_window).unwrap();
+    let make_delivery = |key: &str, created: i64| {
+        let draft = store.create_preview(&owner.id, raster(), created).unwrap();
+        store
+            .submit(
+                &owner.id,
+                &draft,
+                &[],
+                std::slice::from_ref(&printer.id),
+                false,
+                key,
+                created,
+            )
+            .unwrap()
+            .deliveries[0]
+            .id
+            .clone()
+    };
+    let first = make_delivery("first-window-job", before_window);
+    assert!(
+        !store
+            .has_claimable_delivery(&device, before_window)
+            .unwrap()
+    );
+    assert!(store.has_claimable_delivery(&device, opening).unwrap());
+
+    assert_eq!(store.claim(&device, opening).unwrap().unwrap().id, first);
+    store
+        .report(&device, &first, DIGEST, ReportState::Received, opening)
+        .unwrap();
+    store
+        .report(&device, &first, DIGEST, ReportState::Attempting, opening)
+        .unwrap();
+    store
+        .report(&device, &first, DIGEST, ReportState::Sent, opening)
+        .unwrap();
+
+    let second = make_delivery("second-window-job", opening + 60);
+    assert!(
+        !store
+            .has_claimable_delivery(&device, opening + 120)
+            .unwrap()
+    );
+    assert!(
+        store
+            .has_claimable_delivery(&device, opening + DAY)
+            .unwrap()
+    );
+    assert_eq!(
+        store.claim(&device, opening + DAY).unwrap().unwrap().id,
+        second
+    );
+}

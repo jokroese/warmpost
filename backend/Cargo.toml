@@ -13,6 +13,7 @@ axum = "=0.8.9"
 base64 = "=0.22.1"
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 chrono-tz = "=0.10.4"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
 hex = "=0.4.3"
 hmac = "=0.12.1"
 rand = "=0.8.6"

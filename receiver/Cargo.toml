@@ -16,9 +16,10 @@ path = "src/bin/provision.rs"
 required-features = ["host-cli"]
 
 [features]
+ble-lifecycle-test = ["device"]
 host-cli = ["dep:libc", "dep:serde_json"]
 device = [
-    "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",
+    "dep:embassy-sync", "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",
     "dep:embassy-time", "dep:embedded-io-async", "dep:embedded-storage",
     "dep:esp-alloc", "dep:esp-backtrace", "dep:esp-bootloader-esp-idf",
     "dep:esp-hal", "dep:esp-println", "dep:esp-radio", "dep:esp-rtos",
@@ -28,6 +29,7 @@ device = [
 ]
 
 [dependencies]
+embassy-sync = { version = "0.8", optional = true }
 sha2 = { version = "0.10.9", default-features = false }
 libc = { version = "0.2", optional = true }
 serde_json = { version = "1", optional = true }

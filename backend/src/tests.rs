@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use std::{
     collections::HashMap,
     sync::{
@@ -921,4 +922,151 @@ async fn receiving_and_sender_controls_are_account_scoped_and_require_csrf() {
         StatusCode::OK
     );
     assert!(store.connections(&sender_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn device_events_require_protocol_two_and_emit_only_work_hints() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    assert_eq!(
+        request(&app, "GET", "/api/device/events", None, &[])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let token = "ab".repeat(32);
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let owner = dir.account("event-owner").0;
+    let store = dir.store();
+    let printer = store.create_printer(&owner, "Events", &digest).unwrap();
+    let raster = render::render(render::Post {
+        text: "SSE hint".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let preview = store.create_preview(&owner, raster, now()).unwrap();
+    store
+        .submit(
+            &owner,
+            &preview,
+            &[],
+            std::slice::from_ref(&printer.id),
+            false,
+            "sse-hint",
+            now(),
+        )
+        .unwrap();
+
+    let authorization = format!("Bearer {token}");
+    let headers = [("authorization", authorization.as_str())];
+    assert_eq!(
+        request(&app, "GET", "/api/device/events", None, &headers)
+            .await
+            .status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
+
+    let device = [
+        ("authorization", authorization.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
+    let response = request(&app, "GET", "/api/device/events", None, &device).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream; charset=utf-8"
+    );
+    let events = String::from_utf8(
+        tokio::time::timeout(std::time::Duration::from_secs(3), body(response))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(events.starts_with(": connected\n\n"));
+    assert!(events.contains("event: work\ndata: available\n\n"));
+    assert!(!events.contains("authorised"));
+}
+
+#[tokio::test]
+async fn device_events_notify_work_queued_after_connecting() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let token = "cd".repeat(32);
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let owner = dir.account("event-arrival-owner").0;
+    let store = dir.store();
+    let printer = store.create_printer(&owner, "Events", &digest).unwrap();
+    let authorization = format!("Bearer {token}");
+    let device = [
+        ("authorization", authorization.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
+    let response = request(&app, "GET", "/api/device/events", None, &device).await;
+    let mut events = response.into_body().into_data_stream();
+    assert_eq!(
+        events.next().await.unwrap().unwrap().as_ref(),
+        b": connected\n\n"
+    );
+
+    let next = tokio::spawn(async move { events.next().await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let raster = render::render(render::Post {
+        text: "Arrived after connect".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let preview = store.create_preview(&owner, raster, now()).unwrap();
+    store
+        .submit(
+            &owner,
+            &preview,
+            &[],
+            std::slice::from_ref(&printer.id),
+            false,
+            "sse-arrival",
+            now(),
+        )
+        .unwrap();
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(6), next)
+        .await
+        .expect("the stream did not report newly queued work")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.as_ref(), b"event: work\ndata: available\n\n");
+}
+
+#[tokio::test]
+async fn device_events_close_when_the_token_is_revoked() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let token = "ef".repeat(32);
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let owner = dir.account("event-revocation-owner").0;
+    let store = dir.store();
+    let printer = store.create_printer(&owner, "Events", &digest).unwrap();
+    let authorization = format!("Bearer {token}");
+    let device = [
+        ("authorization", authorization.as_str()),
+        ("x-warmpost-protocol", "2"),
+    ];
+    let response = request(&app, "GET", "/api/device/events", None, &device).await;
+    let mut events = response.into_body().into_data_stream();
+    assert_eq!(
+        events.next().await.unwrap().unwrap().as_ref(),
+        b": connected\n\n"
+    );
+
+    let next = tokio::spawn(async move { events.next().await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    store.delete_printer(&owner, &printer.id, now()).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(6), next)
+            .await
+            .expect("the stream stayed open after token revocation")
+            .unwrap()
+            .is_none()
+    );
 }
