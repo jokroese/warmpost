@@ -5,6 +5,10 @@
   export let claimCode = "";
   export let onlinked: () => Promise<void>;
   export let onclaimed: () => void;
+  export let onclose: () => void;
+  let jobDetail = "";
+  let online = false;
+  let waiting = false;
   type Saved = { printer_id: string; name: string; testKey?: string; previewId?: string; jobId?: string; confirmed?: boolean };
   let saved: Saved | null = null;
   let name = "My printer";
@@ -19,20 +23,44 @@
   function persist() { try { if (saved) localStorage.setItem(storageKey, JSON.stringify(saved)); else localStorage.removeItem(storageKey); } catch { /* The current tab still works. */ } }
   async function run(action: () => Promise<void>) { if (busy) return; busy = true; error = ""; try { await action(); } catch (failure) { error = failure instanceof Error ? failure.message : "Please try again."; } finally { busy = false; } }
   async function refresh() {
-    if (!saved?.jobId || refreshing || stopped) return;
+    if (!saved || refreshing || stopped) return;
     refreshing = true;
-    try { const jobs: { id: string; state: string }[] = await (await api("/jobs")).json(); if (!stopped) jobState = jobs.find(job => job.id === saved?.jobId)?.state || "unknown"; }
+    try {
+      const printers: { id: string; last_contact: number | null }[] = await (await api("/printers")).json();
+      const contact = printers.find(p => p.id === saved?.printer_id)?.last_contact;
+      online = Boolean(contact && Date.now() / 1000 - contact < 120);
+      if (saved?.jobId) {
+        const jobs: { id: string; state: string; detail: string }[] = await (await api("/jobs")).json();
+        const job = jobs.find(job => job.id === saved?.jobId);
+        if (!stopped) { jobState = job?.state || "unknown"; jobDetail = job?.detail || ""; }
+      }
+    }
     catch { error = "Could not check the test print. Check your internet connection and try again."; }
     finally { refreshing = false; }
   }
+  async function tryClaim() {
+    if (!claimCode || busy || stopped || !navigator.onLine) return;
+    await run(async () => {
+      let response: Response;
+      try {
+        response = await api("/receiver-pairings/claim", { method: "POST", body: JSON.stringify({ name, claim: claimCode }) });
+      } catch (failure) {
+        if ((failure as { status?: number }).status === 404) return;
+        throw failure;
+      }
+      const printer = await response.json();
+      saved = { printer_id: printer.id, name: printer.name }; persist();
+      waiting = false;
+      try { sessionStorage.removeItem("warmpost.receiver-start"); } catch {}
+      onclaimed(); await onlinked(); await refresh();
+      await tick(); heading?.focus();
+    });
+  }
   async function claim(event: SubmitEvent) {
     event.preventDefault();
-    await run(async () => {
-      const printer = await (await api("/receiver-pairings/claim", { method: "POST", body: JSON.stringify({ name, claim: claimCode }) })).json();
-      saved = { printer_id: printer.id, name: printer.name }; persist();
-      onclaimed(); await onlinked();
-      notice = "Your receiver is linked. Now check that it prints.";
-    });
+    waiting = true;
+    try { sessionStorage.setItem("warmpost.receiver-start", JSON.stringify({ code: claimCode, name })); } catch {}
+    await tryClaim();
   }
   function reset() { saved = null; persist(); error = ""; notice = ""; jobState = ""; }
   async function printTest() {
@@ -54,40 +82,72 @@
       }
       const result = await (await api("/jobs", { method: "POST", body: JSON.stringify({ preview_id: saved.previewId, printer_ids: [saved.printer_id], recipient_ids: [], all: false, idempotency_key: saved.testKey }) })).json();
       saved = { ...saved, jobId: result.deliveries[0].id }; persist();
-      notice = "Test post queued. Wait for the paper before confirming.";
+      notice = "";
       await refresh();
     });
   }
   onMount(() => {
     try { const value = JSON.parse(localStorage.getItem(storageKey) || "null"); if (value && /^[a-f0-9-]{36}$/.test(value.printer_id)) saved = value; } catch {}
+    try {
+      const start = JSON.parse(sessionStorage.getItem("warmpost.receiver-start") || "null");
+      if (claimCode && start?.code === claimCode) { name = start.name; waiting = true; void tryClaim(); }
+    } catch {}
     if (claimCode) void tick().then(() => heading?.focus());
-    void refresh(); const timer = setInterval(() => { if (!busy && !saved?.confirmed) void refresh(); }, 5000);
+    void refresh(); const timer = setInterval(() => { if (waiting) void tryClaim(); else if (!busy && !saved?.confirmed) void refresh(); }, 5000);
     return () => { stopped = true; clearInterval(timer); };
   });
 </script>
 <section aria-labelledby="receiver-setup-title">
-  <h2 id="receiver-setup-title" tabindex="-1" bind:this={heading}>{claimCode ? "Finish setting up your printer" : "Set up a printer"}</h2>
+  <h2 id="receiver-setup-title" tabindex="-1" bind:this={heading}>{claimCode ? (waiting ? "Connect your receiver" : "Name your printer") : saved?.confirmed ? "Your printer is ready" : saved ? "Print a test" : "Set up a printer"}</h2>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if claimCode}
-    <p>Your receiver has connected to Wi-Fi. Give this printer a name and link it to your account.</p>
-    <form onsubmit={claim}><label for="setup-printer-name">Printer name</label><input id="setup-printer-name" required maxlength="60" bind:value={name} disabled={busy}><button disabled={busy || !name.trim()}>Link to my account</button></form>
-  {:else if saved}
-    <h3>{saved.name} is linked</h3>
-    {#if saved.confirmed}<p role="status">Test print confirmed. Your printer is ready.</p><button onclick={reset}>Close setup</button>
+    {#if waiting}
+      <ol>
+        <li>Keep this tab open. Join the Warmpost Wi-Fi network shown on your receiver’s setup card.</li>
+        <li>Open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">the receiver setup page</a>. Choose your home Wi-Fi and printer.</li>
+        <li>After connecting, the hotspot will close. Return to this tab.</li>
+      </ol>
+      <p role="status">Waiting for your receiver. This page will continue automatically when it connects.</p>
+      <details><summary>Still waiting?</summary><p>If your phone has not reconnected, select your home Wi-Fi in Settings. If the receiver hotspot is still visible, return to its setup page to check for an error.</p></details>
+      <button disabled={busy} onclick={tryClaim}>Check connection</button>
     {:else}
-      <p>Keep the printer switched on with paper loaded.</p>
-      {#if !saved.jobId}<button disabled={busy} onclick={printTest}>Send test print</button>
-      {:else}<p role="status">Test post: {jobState === "sent" ? "sent to printer — please check the paper" : jobState || "queued"}.</p><p>If no paper appears, check the printer’s power, paper and distance from the receiver. You can inspect the post in Recent jobs below.</p><button disabled={busy} onclick={() => { if (saved) { saved = { ...saved, confirmed: true }; persist(); } }}>Yes, it printed</button>{/if}
-      <button disabled={busy} onclick={reset}>Finish later</button>
+    <p>Choose a name, then we’ll connect this receiver to your home Wi-Fi.</p>
+    <form onsubmit={claim}><label for="setup-printer-name">Printer name</label><input id="setup-printer-name" required maxlength="60" bind:value={name} disabled={busy}><button disabled={busy || !name.trim()}>Continue to Wi-Fi setup</button></form>
+    {/if}
+  {:else if saved}
+    {#if saved.confirmed}
+      <p>{saved.name} is ready to receive posts.</p>
+      <button onclick={onclose}>Start using Warmpost</button>
+    {:else}
+      <p><strong>{saved.name}</strong> is linked to your account.</p>
+      {#if !saved.jobId}
+        <p>Switch on your printer and load paper, then send one test print.</p>
+        <p role="status">{online ? "Your receiver is connected." : "Waiting for your receiver to connect. Keep it powered on."}</p>
+        <button disabled={busy} onclick={printTest}>{busy ? "Preparing test…" : "Send test print"}</button>
+      {:else}
+        <p role="status">
+          {#if jobState === "queued"}{online ? "Your test is queued for the receiver." : "Your test is queued. Waiting for your receiver to connect."}
+          {:else if jobState === "received" || jobState === "attempting"}Sending your test to the printer…
+          {:else if jobState === "sent"}The test was sent. Did it print on paper?
+          {:else if jobState === "uncertain"}The receiver could not confirm the result. Check the paper before sending anything again.
+          {:else if ["failed", "cancelled", "expired"].includes(jobState)}The test did not complete.
+          {:else}Checking your test print…{/if}
+        </p>
+        {#if jobDetail}<p>{jobDetail}</p>{/if}
+        <button disabled={busy} onclick={() => { if (saved) { saved = { ...saved, confirmed: true }; persist(); } }}>Yes, it printed</button>
+        <details><summary>Nothing printed?</summary>
+          <p>Keep the receiver powered on and connected to your home Wi-Fi. Check that the printer has paper and is close to the receiver.</p>
+          <p>A queued test will print when the receiver connects. Leave it queued while checking the connection.</p>
+          <button disabled={refreshing} onclick={refresh}>Check connection</button>
+        </details>
+      {/if}
+      <button disabled={busy} onclick={onclose}>Finish later</button>
     {/if}
   {:else}
-    <ol>
-      <li>Turn on your printer and receiver.</li>
-      <li>Scan the receiver’s Wi-Fi QR code, or join its <strong>Warmpost-…</strong> network in your phone’s Wi-Fi settings.</li>
-      <li>Open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">http://192.168.4.1</a> and choose your home Wi-Fi and printer.</li>
-      <li>The receiver page will guide you back here to finish.</li>
-    </ol>
+    <button onclick={onclose}>Back to Warmpost</button>
+    <p>Scan the setup QR code supplied with your receiver while your phone is connected to the internet. It opens this account with the receiver already selected.</p>
+    <p>Keep the setup card with your receiver. Its link is needed to connect the receiver to your account.</p>
     <details><summary>Already configured this receiver?</summary><p>Press and release RESET, then hold BOOT for 2 seconds during the first 5 seconds. Do not hold BOOT while pressing RESET.</p></details>
   {/if}
 </section>

@@ -1,3 +1,38 @@
+# Account-first receiver setup
+
+The setup card now includes a private HTTPS QR link containing the receiver claim
+secret in the URL fragment. Generate it using receiver/tools/setup-label.mjs after
+installing frontend dependencies. Keep the card private. The device token stays
+on the receiver and is never included in the QR.
+
+1. Scan the card while online, sign in, name the printer and continue.
+2. Keep the account tab open. Join the receiver hotspot and open its local page.
+3. Enter home Wi-Fi and choose a printer. The receiver registers its pairing.
+4. After successful registration and saving pending configuration, the receiver
+   closes the hotspot and restarts. Failed connections keep setup available.
+5. The phone can reconnect to its normal network. Return to the account tab.
+   It claims the registered receiver automatically and shows the test print step.
+6. The receiver waits for authenticated account confirmation before activating
+   the configuration and collecting jobs.
+
+Phone reconnection and returning to the account tab are OS-controlled. Provide
+manual Wi-Fi instructions as a fallback. Never depend on automatic browser
+navigation from the captive portal.
+
+Receiver identity is persisted before printing the setup card. Existing pending
+pairing credentials are preserved during migration. A card authorises possession
+of that receiver; keep it private. Transferring ownership or recovering deleted
+server credentials requires a separate reset/re-enrolment design.
+
+## Verification
+
+The frontend typecheck and production build pass. The ESP32 release build passes.
+An isolated browser test verified name → waiting → automatic claim → test screen
+when a simulated receiver registers. Real phone reconnection remains a hardware
+acceptance check.
+
+## Previous protocol implementation notes
+
 # Receiver hotspot setup
 
 ## User flow
