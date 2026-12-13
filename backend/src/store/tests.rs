@@ -1115,7 +1115,7 @@ fn migration_preserves_accounts_invitations_blocks_and_device_credentials() {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        4
+        super::SCHEMA_VERSION
     );
     assert!(
         store
@@ -1318,5 +1318,308 @@ fn event_readiness_rechecks_schedule_and_rate_limit_expiry() {
     assert_eq!(
         store.claim(&device, opening + DAY).unwrap().unwrap().id,
         second
+    );
+}
+
+#[test]
+fn receiver_setup_is_one_use_retryable_and_does_not_replace_receiving() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let other = account(&store, "Other");
+    let setup = store
+        .create_receiver_setup(&owner.id, " Kitchen ", NOW)
+        .unwrap();
+    assert!(store.printers(&owner.id).unwrap().is_empty());
+    assert!(
+        store
+            .receiver_setup(&other.id, &setup.setup.id, NOW)
+            .is_err()
+    );
+    assert!(
+        store
+            .cancel_receiver_setup(&other.id, &setup.setup.id, NOW)
+            .is_err()
+    );
+    let token = "a".repeat(64);
+    let printer = store
+        .redeem_receiver_setup(&setup.code, &token, NOW)
+        .unwrap();
+    assert_eq!(printer.name, "Kitchen");
+    assert_eq!(
+        store.receiving(&owner.id).unwrap().printer_id,
+        Some(printer.id.clone())
+    );
+    assert_eq!(
+        store
+            .redeem_receiver_setup(&setup.code, &token, NOW + 1)
+            .unwrap()
+            .id,
+        printer.id
+    );
+    assert!(
+        store
+            .redeem_receiver_setup(&setup.code, &"b".repeat(64), NOW + 1)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .receiver_setup(&owner.id, &setup.setup.id, NOW + 1)
+            .unwrap()
+            .state,
+        "linked"
+    );
+    assert!(
+        store
+            .cancel_receiver_setup(&owner.id, &setup.setup.id, NOW + 1)
+            .is_err()
+    );
+    let second = store
+        .create_receiver_setup(&owner.id, "Desk", NOW + 2)
+        .unwrap();
+    assert!(
+        store
+            .redeem_receiver_setup(&second.code, &token, NOW + 2)
+            .is_err()
+    );
+    store
+        .redeem_receiver_setup(&second.code, &"b".repeat(64), NOW + 2)
+        .unwrap();
+    assert_eq!(
+        store.receiving(&owner.id).unwrap().printer_id,
+        Some(printer.id.clone())
+    );
+    store
+        .delete_printer(&owner.id, &printer.id, NOW + 3)
+        .unwrap();
+    assert!(
+        store
+            .redeem_receiver_setup(&setup.code, &token, NOW + 3)
+            .is_err()
+    );
+}
+
+#[test]
+fn receiver_setup_expires_cancels_and_starting_again_invalidates_previous_code() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let first = store.create_receiver_setup(&owner.id, "Desk", NOW).unwrap();
+    let setup = store
+        .create_receiver_setup(&owner.id, "Desk", NOW + 1)
+        .unwrap();
+    let token = "a".repeat(64);
+    assert!(
+        store
+            .redeem_receiver_setup(&first.code, &token, NOW + 1)
+            .is_err()
+    );
+    assert!(
+        store
+            .redeem_receiver_setup(&setup.code, &token, setup.setup.expires)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .receiver_setup(&owner.id, &setup.setup.id, setup.setup.expires)
+            .unwrap()
+            .state,
+        "expired"
+    );
+    let setup = store
+        .create_receiver_setup(&owner.id, "Desk", NOW + 2)
+        .unwrap();
+    store
+        .cancel_receiver_setup(&owner.id, &setup.setup.id, NOW + 3)
+        .unwrap();
+    assert!(
+        store
+            .redeem_receiver_setup(&setup.code, &token, NOW + 4)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .receiver_setup(&owner.id, &setup.setup.id, NOW + 4)
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+    assert!(store.printers(&owner.id).unwrap().is_empty());
+}
+
+#[test]
+fn receiver_setup_redemption_is_atomic_across_receivers() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let setup = store.create_receiver_setup(&owner.id, "Desk", NOW).unwrap();
+    let barrier = std::sync::Arc::new(Barrier::new(2));
+    let threads: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|digit| {
+            let store = store.clone();
+            let code = setup.code.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                store
+                    .redeem_receiver_setup(&code, &digit.repeat(64), NOW)
+                    .is_ok()
+            })
+        })
+        .collect();
+    assert_eq!(
+        threads
+            .into_iter()
+            .map(|t| usize::from(t.join().unwrap()))
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(store.printers(&owner.id).unwrap().len(), 1);
+}
+
+#[test]
+fn receiver_setup_migrates_v4_without_changing_existing_printers() {
+    let db = Database::new();
+    let old = Connection::open(db.path()).unwrap();
+    old.execute_batch(include_str!("schema.sql")).unwrap();
+    old.pragma_update(None, "user_version", 4).unwrap();
+    old.execute(
+        "INSERT INTO accounts VALUES ('owner','issuer','subject','Owner')",
+        [],
+    )
+    .unwrap();
+    let digest: [u8; 32] = Sha256::digest(b"existing-device").into();
+    old.execute("INSERT INTO printers(id,owner_id,name,token_digest) VALUES('printer','owner','Kitchen',?1)", [digest]).unwrap();
+    old.execute("INSERT INTO receiving VALUES('owner','printer')", [])
+        .unwrap();
+    drop(old);
+    let store = db.store();
+    assert!(store.device_printer("existing-device", NOW).is_ok());
+    assert_eq!(
+        store.receiving("owner").unwrap().printer_id.as_deref(),
+        Some("printer")
+    );
+    let setup = store.create_receiver_setup("owner", "Desk", NOW).unwrap();
+    store
+        .redeem_receiver_setup(&setup.code, &"a".repeat(64), NOW)
+        .unwrap();
+    assert_eq!(
+        store.receiving("owner").unwrap().printer_id.as_deref(),
+        Some("printer")
+    );
+    assert_eq!(db.store().printers("owner").unwrap().len(), 2);
+}
+
+#[test]
+fn receiver_initiates_pairing_without_creating_unowned_printers() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let other = account(&store, "Other");
+    let token = "a".repeat(64);
+    let claim = "b".repeat(64);
+    store
+        .register_receiver_pairing(&token, &claim, NOW)
+        .unwrap();
+    assert!(store.printers(&owner.id).unwrap().is_empty());
+    assert!(!store.receiver_pairing_ready(&token, NOW).unwrap());
+    assert!(store.device_printer(&token, NOW).is_err());
+    store
+        .register_receiver_pairing(&token, &claim, NOW + 1)
+        .unwrap();
+    assert!(
+        store
+            .register_receiver_pairing(&token, &"c".repeat(64), NOW + 1)
+            .is_err()
+    );
+    assert!(
+        store
+            .register_receiver_pairing(&"c".repeat(64), &claim, NOW + 1)
+            .is_err()
+    );
+    let printer = store
+        .claim_receiver_pairing(&owner.id, &claim, "Desk", NOW + 2)
+        .unwrap();
+    assert!(store.receiver_pairing_ready(&token, NOW + 2).unwrap());
+    assert_eq!(
+        store
+            .claim_receiver_pairing(&owner.id, &claim, "Ignored retry name", NOW + 3)
+            .unwrap()
+            .id,
+        printer.id
+    );
+    assert!(
+        store
+            .claim_receiver_pairing(&other.id, &claim, "Hijack", NOW + 3)
+            .is_err()
+    );
+    assert_eq!(
+        store.receiving(&owner.id).unwrap().printer_id,
+        Some(printer.id.clone())
+    );
+    store
+        .delete_printer(&owner.id, &printer.id, NOW + 4)
+        .unwrap();
+    assert!(
+        store
+            .register_receiver_pairing(&token, &claim, NOW + 5)
+            .is_err()
+    );
+    assert!(store.receiver_pairing_ready(&token, NOW + 5).is_err());
+    assert!(
+        store
+            .claim_receiver_pairing(&owner.id, &claim, "Revive", NOW + 5)
+            .is_err()
+    );
+}
+
+#[test]
+fn pairing_link_expiry_and_competing_accounts_are_atomic() {
+    let db = Database::new();
+    let store = db.store();
+    let owner = account(&store, "Owner");
+    let other = account(&store, "Other");
+    let token = "a".repeat(64);
+    let claim = "b".repeat(64);
+    assert!(
+        store
+            .register_receiver_pairing(&token, &token, NOW)
+            .is_err()
+    );
+    store
+        .register_receiver_pairing(&token, &claim, NOW)
+        .unwrap();
+    assert!(
+        store
+            .claim_receiver_pairing(&owner.id, &claim, "Desk", NOW + 1800)
+            .is_err()
+    );
+    assert!(store.receiver_pairing_ready(&token, NOW + 1800).is_err());
+    // Only the receiver's credential can renew the link after returning to setup.
+    store
+        .register_receiver_pairing(&token, &claim, NOW + 1801)
+        .unwrap();
+    let barrier = std::sync::Arc::new(Barrier::new(2));
+    let threads: Vec<_> = [owner, other]
+        .into_iter()
+        .map(|owner| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let claim = claim.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                store
+                    .claim_receiver_pairing(&owner.id, &claim, "Desk", NOW + 1802)
+                    .is_ok()
+            })
+        })
+        .collect();
+    assert_eq!(
+        threads
+            .into_iter()
+            .map(|t| usize::from(t.join().unwrap()))
+            .sum::<usize>(),
+        1
     );
 }

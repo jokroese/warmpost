@@ -70,7 +70,13 @@ impl Storage {
     }
 
     pub fn load_config(&mut self, content: &mut [u8; CONFIG_BYTES]) -> Option<usize> {
-        let address = self.offset + 2 * SECTOR_BYTES;
+        self.load_document(2, content)
+    }
+    pub fn load_setup(&mut self, content: &mut [u8; CONFIG_BYTES]) -> Option<usize> {
+        self.load_document(3, content)
+    }
+    fn load_document(&mut self, sector: u32, content: &mut [u8; CONFIG_BYTES]) -> Option<usize> {
+        let address = self.offset + sector * SECTOR_BYTES;
         let mut header = [0; CONFIG_HEADER_BYTES];
         let mut digest = [0; CONFIG_HASH_BYTES];
         self.flash.read(address, &mut header).ok()?;
@@ -94,6 +100,15 @@ impl Storage {
     }
 
     pub fn save_config(&mut self, content: &[u8]) -> Result<(), &'static str> {
+        self.save_document(2, content)
+    }
+    pub fn save_setup(&mut self, content: &[u8]) -> Result<(), &'static str> {
+        self.save_document(3, content)
+    }
+    fn save_document(&mut self, sector: u32, content: &[u8]) -> Result<(), &'static str> {
+        if content.len() > CONFIG_BYTES {
+            return Err("configuration too large");
+        }
         use sha2::{Digest, Sha256};
         let align_len = (content.len() + 3) & !3;
         let mut bytes = [0; CONFIG_HEADER_BYTES + CONFIG_BYTES + CONFIG_HASH_BYTES];
@@ -103,7 +118,7 @@ impl Storage {
         bytes[12 + align_len..12 + align_len + CONFIG_HASH_BYTES]
             .copy_from_slice(&Sha256::digest(content));
         self.write(
-            self.offset + 2 * SECTOR_BYTES,
+            self.offset + sector * SECTOR_BYTES,
             &bytes[..12 + align_len + CONFIG_HASH_BYTES],
         )
     }

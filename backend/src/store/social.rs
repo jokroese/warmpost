@@ -107,7 +107,7 @@ impl Grant {
     }
 }
 
-fn printer_name(name: &str) -> Result<&str> {
+pub(super) fn printer_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if !(1..=60).contains(&name.chars().count()) || name.chars().any(char::is_control) {
         return Err(invalid(

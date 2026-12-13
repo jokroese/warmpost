@@ -3,38 +3,39 @@ use embedded_io_async::Read;
 use esp_hal::{Async, usb_serial_jtag::UsbSerialJtagRx};
 use esp_println::println;
 use heapless::String;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use trouble_host::prelude::{AddrKind, Address, BdAddr};
 use warmpost_receiver::delivery::lower_hex;
 
 use crate::storage::{CONFIG_BYTES, Storage};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provisioning {
     pub wifi_ssid: String<32>,
     pub wifi_password: String<64>,
     pub host: String<253>,
     pub token: String<256>,
-    printer_mac: String<17>,
-    printer_address_type: AddressType,
+    pub printer_mac: String<17>,
+    pub printer_address_type: AddressType,
     pub earliest_unix_time: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum AddressType {
+pub enum AddressType {
     Public,
     Random,
 }
 
 pub enum Selected {
     Scan,
+    Setup,
     Run(Provisioning),
 }
 
 impl Provisioning {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
         let mut scratch = [0; 256];
         let (config, bytes_read) =
             serde_json_core::from_slice_escaped::<Self>(bytes, &mut scratch).ok()?;
@@ -104,7 +105,7 @@ pub async fn read(mut rx: UsbSerialJtagRx<'static, Async>, storage: &mut Storage
     if loaded.is_some() {
         println!("BOOT: send scan or provision within 5 s");
     } else {
-        println!("SETUP: send scan or provision");
+        return Selected::Setup;
     }
     loop {
         let command = if loaded.is_some() {
@@ -117,6 +118,7 @@ pub async fn read(mut rx: UsbSerialJtagRx<'static, Async>, storage: &mut Storage
         };
         match command.map(|n| &buf[..n]) {
             Some(b"scan") => return Selected::Scan,
+            Some(b"hotspot") => return Selected::Setup,
             Some(b"provision") => {
                 println!("PROVISION: send one JSON line");
                 match with_timeout(Duration::from_secs(60), line(&mut rx, &mut buf)).await {

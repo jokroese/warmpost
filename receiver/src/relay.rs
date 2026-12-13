@@ -47,12 +47,17 @@ enum Request<'a> {
     Claim(&'a mut [u8], Instant),
     Report(State),
     Status,
+    Setup,
+    Pair,
+    PairStatus,
 }
 
 enum Response {
     Claim(Option<Claim>),
     Report(ReportOutcome),
     Status(DeliveryStatus),
+    Setup,
+    Paired(bool),
 }
 
 #[derive(Deserialize)]
@@ -175,6 +180,44 @@ impl<'a> Relay<'a> {
                 return Err(Error::Connect);
             }
             incoming = &raw[..n];
+        }
+    }
+
+    pub async fn register_pairing(&self, claim: &str) -> Result<(), Error> {
+        let mut body = String::<96>::new();
+        write!(body, "{{\"claim\":\"{}\"}}", claim).map_err(|_| Error::Request)?;
+        match self
+            .request("/api/device/pair", body.as_bytes(), Request::Pair)
+            .await?
+        {
+            Response::Paired(_) => Ok(()),
+            _ => Err(Error::Request),
+        }
+    }
+    pub async fn pairing_ready(&self) -> Result<bool, Error> {
+        match self
+            .request("/api/device/pair/status", b"", Request::PairStatus)
+            .await?
+        {
+            Response::Paired(ready) => Ok(ready),
+            _ => Err(Error::Request),
+        }
+    }
+
+    pub async fn setup(&self, code: &str) -> Result<(), Error> {
+        let mut body = String::<160>::new();
+        write!(
+            body,
+            "{{\"code\":\"{}\",\"token\":\"{}\"}}",
+            code, self.token
+        )
+        .map_err(|_| Error::Request)?;
+        match self
+            .request("/api/device/setup", body.as_bytes(), Request::Setup)
+            .await?
+        {
+            Response::Setup => Ok(()),
+            _ => Err(Error::Request),
         }
     }
 
@@ -326,6 +369,16 @@ async fn read_response(
     incoming: &[u8],
 ) -> Result<Response, Error> {
     match (request, status) {
+        (Request::Pair, 204) if field(headers, "X-Warmpost-Pairing")? == b"registered" => {
+            Ok(Response::Paired(false))
+        }
+        (Request::PairStatus, 200) if field(headers, "X-Warmpost-Pairing")? == b"linked" => {
+            Ok(Response::Paired(true))
+        }
+        (Request::PairStatus, 202) if field(headers, "X-Warmpost-Pairing")? == b"waiting" => {
+            Ok(Response::Paired(false))
+        }
+        (Request::Setup, 200) => Ok(Response::Setup),
         (Request::Report(state), _) => {
             let decision = field(headers, "X-Warmpost-Decision").ok();
             ReportOutcome::from_status(state, status, decision)

@@ -111,6 +111,7 @@ struct App {
     store: Store,
     auth: Auth,
     render_rate: RateLimit,
+    pairing_rate: RateLimit,
     render_slots: Arc<Semaphore>,
 }
 
@@ -120,6 +121,7 @@ impl App {
             store,
             auth,
             render_rate: RateLimit::per_minute(600),
+            pairing_rate: RateLimit::per_minute(120),
             render_slots: Arc::new(Semaphore::new(2)),
         }
     }
@@ -227,6 +229,15 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/senders", get(grants))
         .route("/api/senders/{account}", axum::routing::patch(update_grant))
         .route("/api/printers/{id}/rotate", post(rotate_printer))
+        .route("/api/receiver-setups", post(create_receiver_setup))
+        .route(
+            "/api/receiver-setups/{id}",
+            get(receiver_setup).delete(cancel_receiver_setup),
+        )
+        .route("/api/device/setup", post(redeem_receiver_setup))
+        .route("/api/device/pair", post(register_receiver_pairing))
+        .route("/api/device/pair/status", post(receiver_pairing_status))
+        .route("/api/receiver-pairings/claim", post(claim_receiver_pairing))
         .route("/api/device/claim", post(claim))
         .route("/api/device/events", get(device_events))
         .route("/api/device/jobs/{id}/report", post(report))
@@ -1014,3 +1025,124 @@ async fn shutdown() {
 
 #[cfg(test)]
 mod tests;
+
+async fn create_receiver_setup(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<store::CreatedReceiverSetup>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let CreatePrinter { name } = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .create_receiver_setup(&session.account_id, &name, now())
+        })
+        .await?,
+    ))
+}
+
+async fn receiver_setup(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<store::ReceiverSetup>> {
+    let session = authenticate(&app, &headers, false).await?;
+    Ok(Json(
+        blocking(move || app.store.receiver_setup(&session.account_id, &id, now())).await?,
+    ))
+}
+
+async fn cancel_receiver_setup(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<StatusCode> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    blocking(move || {
+        app.store
+            .cancel_receiver_setup(&session.account_id, &id, now())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemReceiverSetup {
+    code: String,
+    token: String,
+}
+
+async fn redeem_receiver_setup(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<store::Printer>> {
+    check_device_protocol(request.headers())?;
+    let RedeemReceiverSetup { code, token } = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || app.store.redeem_receiver_setup(&code, &token, now())).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairReceiver {
+    claim: String,
+}
+async fn register_receiver_pairing(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Response> {
+    check_device_protocol(request.headers())?;
+    let token = app.auth.device_token(request.headers())?.to_owned();
+    app.pairing_rate
+        .check("Receiver setup is busy. Please try again shortly.")?;
+    let PairReceiver { claim } = read_json(request, SMALL_BODY).await?;
+    blocking(move || app.store.register_receiver_pairing(&token, &claim, now())).await?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-warmpost-pairing", "registered")],
+    )
+        .into_response())
+}
+async fn receiver_pairing_status(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    check_device_protocol(&headers)?;
+    let token = app.auth.device_token(&headers)?.to_owned();
+    let ready = blocking(move || app.store.receiver_pairing_ready(&token, now())).await?;
+    Ok((
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        },
+        [(
+            "x-warmpost-pairing",
+            if ready { "linked" } else { "waiting" },
+        )],
+    )
+        .into_response())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimReceiverPairing {
+    claim: String,
+    name: String,
+}
+
+async fn claim_receiver_pairing(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<store::Printer>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let ClaimReceiverPairing { claim: code, name } = read_json(request, SMALL_BODY).await?;
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .claim_receiver_pairing(&session.account_id, &code, &name, now())
+        })
+        .await?,
+    ))
+}

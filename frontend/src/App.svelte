@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import ReceiverSetup from "./ReceiverSetup.svelte";
   import PrinterSettings from "./PrinterSettings.svelte";
   import AccountSharing from "./AccountSharing.svelte";
   import AccountEntry, { authClient, pendingCodeKey } from "./AccountEntry.svelte";
@@ -55,6 +56,9 @@
 
   let screen: Screen = "connecting";
   let accountName = "";
+  let accountId = "";
+  let receiverClaim = "";
+  function claimedReceiver() { receiverClaim = ""; try { sessionStorage.removeItem("warmpost.receiver-claim"); } catch {} const url = new URL(window.location.href); url.hash = ""; window.history.replaceState(window.history.state, "", url); }
   const sessionEnded = "Your session ended. Sign in again to continue.";
   let inviteToken = "";
   let invitation: InvitationPreview | null = null;
@@ -187,6 +191,7 @@
     const session: Session = await response.json();
     csrfToken = session.csrf_token;
     accountName = session.account_name;
+    accountId = session.account_id;
     try { sessionStorage.removeItem(pendingCodeKey); } catch { /* The form also works without browser storage. */ }
     if (!accountName.trim()) {
       screen = "needs-name";
@@ -572,6 +577,12 @@
   onMount(() => {
     renderer = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
     const pageUrl = new URL(window.location.href);
+    const claim = new URLSearchParams(pageUrl.hash.slice(1)).get("receiver");
+    try {
+      if (claim && /^[a-f0-9]{64}$/.test(claim)) sessionStorage.setItem("warmpost.receiver-claim", JSON.stringify({ code: claim, saved: Date.now() }));
+      const pending = JSON.parse(sessionStorage.getItem("warmpost.receiver-claim") || "null");
+      if (pending && /^[a-f0-9]{64}$/.test(pending.code) && Date.now() - pending.saved < 30 * 60 * 1000) receiverClaim = pending.code;
+    } catch { if (claim && /^[a-f0-9]{64}$/.test(claim)) receiverClaim = claim; }
     inviteToken = pageUrl.searchParams.get("invite") ?? "";
     try {
       if (!pageUrl.searchParams.has("invite")) {
@@ -641,6 +652,7 @@
   {:else if screen === "unavailable"}
     <button type="button" onclick={finishSignIn}>Try again</button>
   {:else if screen === "signed-out" || screen === "needs-name"}
+    {#if receiverClaim}<p>Your receiver is connected. Sign in to link it to your account and finish setup.</p>{/if}
     {#key screen}
       <AccountEntry
         needsName={screen === "needs-name"}
@@ -651,6 +663,7 @@
       />
     {/key}
   {:else}
+    <ReceiverSetup {api} {accountId} claimCode={receiverClaim} onlinked={refreshPrinters} onclaimed={claimedReceiver} />
     <div class="workspace">
       <section aria-labelledby="compose-title">
         <h2 id="compose-title" tabindex="-1" bind:this={composeHeading}>Compose a post</h2>
@@ -798,14 +811,17 @@
       <AccountSharing {api} />
     </section>
 
+
     <details class="printers">
       <summary>Printers</summary>
+      <details><summary>Advanced: manual receiver provisioning</summary>
       <form onsubmit={addPrinter}>
         <label for="new-printer">Printer name</label>
         <input id="new-printer" required bind:value={newPrinterName} disabled={busy || issuedToken !== null} />
         <button type="submit" disabled={busy || issuedToken !== null || !newPrinterName.trim()}>Add printer</button>
       </form>
 
+      </details>
       {#if printersError}<p role="status">{printersError}</p>{/if}
       {#if printers.length}
         <ul>

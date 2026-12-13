@@ -8,13 +8,16 @@ use uuid::Uuid;
 use crate::{ApiError, Result, render::Raster};
 
 mod delivery;
+mod pairing;
 mod policy;
 mod posts;
+mod setup;
 mod social;
 
 pub use delivery::{ReportOutcome, ReportState};
 pub use policy::PrinterPolicy;
 pub use posts::{Job, Submission};
+pub use setup::{CreatedReceiverSetup, ReceiverSetup};
 pub use social::{
     CreatedInvitation, Grant, Invitation, InvitationView, Printer, Receiving, Recipient,
 };
@@ -22,7 +25,7 @@ pub use social::{
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Clone)]
 pub struct Store {
@@ -48,10 +51,23 @@ impl Store {
                 |row| row.get::<_, bool>(0),
             )? => {
                 tx.execute_batch(include_str!("store/schema.sql"))?;
+                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
+                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             3 => {
                 tx.execute_batch(include_str!("store/migrate_v4.sql"))?;
+                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
+                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            4 => {
+                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
+                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            5 => {
+                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => (),
