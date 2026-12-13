@@ -1,121 +1,148 @@
 # Deploy Warmpost with Coolify
 
-Run one Git-backed **Application** with the **Dockerfile** build strategy. The Rust server serves the Svelte frontend on the same HTTPS origin. Each receiver uses its own device token over HTTPS to pick up jobs for its assigned printer.
+Use one Git-backed **Dockerfile Application**. The image contains a Node service
+for Better Auth and a private Rust server for Warmpost. Accounts are open;
+printer invitations control sending access. Signup and sign-in stay inside
+Warmpost and use the same emailed code flow.
 
 ## Application settings
 
 | Coolify setting | Value |
 | --- | --- |
-| Repository and branch | `jokroese/warmpost`, branch `main` |
+| Source | This repository and the intended release branch |
+| Build strategy | Dockerfile |
 | Base Directory | `/` |
 | Dockerfile Location | `/Dockerfile` |
 | Ports Exposes | `8000` |
-| Domains | `https://warmpost.jobi.is` |
-| Port Mappings | Leave empty |
-| Persistent Storage | Volume Mount named `warmpost-data` with destination `/var/lib/warmpost` |
-| Healthcheck | Use the image probe, which requests `http://127.0.0.1:8000/healthz` from inside the container |
+| Domain | Your HTTPS origin, for example `https://warmpost.jobi.is` |
+| Port Mappings | Empty |
+| Persistent Storage | Existing volume mounted at `/var/lib/warmpost` |
+| Healthcheck | Image probe at `http://127.0.0.1:8000/healthz` |
 
-Select **Consistent name (no rolling updates)** under container naming so the old and new server cannot overlap. If your Coolify version lacks that setting, stop the application before redeploying. Allow for a short service interruption while the replacement starts. Keep the existing volume attached to every release. [Coolify Dockerfile applications](https://coolify.io/docs/applications/builds/dockerfile) · [Persistent storage](https://coolify.io/docs/applications/configuration/persistent-storage) · [Rolling updates](https://coolify.io/docs/applications/deployments/rolling-updates)
+Use one instance and **Consistent name (no rolling updates)**. If unavailable,
+stop the old application before redeploying. Both services run as UID/GID 10001;
+restored storage must be writable by that user. The Node process supervises Rust,
+checks its readiness, and shuts it down with the application. Rust listens only
+on loopback; do not expose its internal port.
+[Dockerfile applications](https://coolify.io/docs/applications/builds/dockerfile)
 
-Disable the dashboard Healthcheck to use the image probe. If you configure an HTTP probe in Coolify, use port `8000`, path `/healthz` and HTTP from inside the container. [Coolify health checks](https://coolify.io/docs/applications/configuration/health-checks)
+## Runtime variables
 
-The image runs as UID and GID `10001` and gives that user ownership of the data directory. Docker preserves the ownership when initialising a fresh named volume. Give UID and GID `10001` write access to a restored volume.
-
-## Runtime environment
-
-Set these variables in the application’s Environment Variables settings. Enable runtime availability, disable build-time availability and keep preview deployments disconnected from production credentials and storage. [Coolify environment variables](https://coolify.io/docs/applications/configuration/environment-variables)
+Set these in Coolify with **Available at Runtime** enabled and **Available at
+Buildtime** disabled. Do not put secrets in the repository or the frontend.
 
 | Variable | Value |
 | --- | --- |
-| `WARMPOST_ORIGIN` | `https://warmpost.jobi.is` (no trailing slash) |
-| `WARMPOST_PASSWORD_HASH` | Argon2id hash of the shared sign-in password. Set Interpolation to **Literal** to preserve the dollar signs. |
-| `WARMPOST_SESSION_SECRET` | 32 random bytes encoded as 64 hexadecimal characters |
-| `WARMPOST_DEVICE_TOKEN` | Set only for the first start when upgrading an existing single-printer installation. Use the current token from that installation. |
+| `WARMPOST_ORIGIN` | Exact public HTTPS origin, without a trailing slash |
+| `WARMPOST_SESSION_SECRET` | 64 hexadecimal characters from `openssl rand -hex 32`; the existing value can be retained |
+| `WARMPOST_AUTH_SECRET` | A separate value from `openssl rand -hex 32`; retain it across redeployments |
+| `RESEND_API_KEY` | Resend API key with permission to send from your verified domain |
+| `WARMPOST_EMAIL_FROM` | For example `Warmpost <post@your-verified-domain.example>` |
+| `WARMPOST_DATA` | `/var/lib/warmpost/email-accounts-v1` for the fresh email-account installation |
 
-This is a Git-backed **Dockerfile Application**. The `SERVICE_URL_*` and
-`SERVICE_PASSWORD_*` magic variables belong to Compose stacks; they do not
-generate credentials for this application. Coolify provides `COOLIFY_URL`, but
-the server requires one exact browser origin, so set `WARMPOST_ORIGIN` to the
-chosen domain explicitly. The Dockerfile already sets its bind address and
-data path. [Coolify application variables](https://coolify.io/docs/applications/configuration/environment-variables) · [Compose generated values](https://coolify.io/docs/applications/builds/docker-compose)
+The Dockerfile supplies the public bind address and static directory. Leave
+`WARMPOST_BACKEND_URL`, `WARMPOST_BACKEND_BINARY`, `WARMPOST_BIND` and
+`WARMPOST_AUTH_URL` unset in Coolify; the entry point manages its internal processes.
 
-Generate the password hash from the repository root. This prompts for the
-shared password without putting it in the command line, then prints an
-Argon2id PHC string. Copy the entire output, including its `$` separators,
-into `WARMPOST_PASSWORD_HASH` in Coolify's **Normal** variable view. Set
-Interpolation to **Literal**, Build time to **Not available during build**,
-and Runtime to **Available in the container**.
+### Resend
 
-```sh
-bash -c 'read -r -s -p "Shared password: " password; printf "\n" >&2; printf "%s" "$password"' \
-  | cargo run --quiet --locked --manifest-path backend/Cargo.toml -- hash-password
-```
+Use the sending domain already verified with Resend. The API key previously used
+as Pocket ID’s SMTP password can be reused if its permissions include this domain,
+or create a dedicated sending key. `WARMPOST_EMAIL_FROM` must use that verified
+domain. Warmpost sends six-digit codes through the Resend HTTPS API; no SMTP port
+or Pocket ID email settings are involved. A delivery API failure becomes a retry
+message, not a successful “code sent” screen. Resend accepting a message does not
+prove it reached the inbox; check delivery using a real address after deployment.
+[Resend email API](https://resend.com/docs/api-reference/emails/send-email)
 
-Run `openssl rand -hex 32` to generate the session secret. Save the secret
-as a runtime-only variable in Coolify, then lock the variable.
+### Proxy-aware rate limits
 
-## Set up a new installation
+`WARMPOST_TRUSTED_PROXIES` optionally lists trusted proxy IPs or CIDRs, separated
+by commas. Only configure actual ingress proxies; do not use a blanket wildcard.
+The service walks `X-Forwarded-For` from the trusted socket peer towards the first
+untrusted address. It replaces its internal client-IP header itself.
 
-1. Deploy with a fresh persistent volume and leave `WARMPOST_DEVICE_TOKEN`
-   unset.
-2. Sign in with the shared password. Open **Printers**, enter a name and
-   select **Add printer**.
-3. Copy the device token from the one-time notice and use it in the
-   receiver’s private USB provisioning JSON. Repeat with a separate
-   receiver and token for each physical printer. [Receiver USB setup](../receiver/README.md)
+When unset, authentication limits use the direct socket peer. Behind Coolify,
+users can therefore share the proxy’s quota. The defaults allow 20 code emails
+and 45 code verification requests per minute per resolved address. Each code has
+its own three-guess limit. Set the trusted proxies when opening the installation
+to more users, and ensure the app is reachable only through those proxies. For
+Cloudflare in front of Coolify, include both proxy layers in the trusted chain
+only if that reflects the server’s actual routing.
 
-## Upgrade an existing single-printer installation
+## Move from Pocket ID: start fresh
 
-1. Ask users to pause sending and let active deliveries finish before the
-   maintenance window. Keep the previous application image and the
-   current runtime settings, including the old device token, available for
-   rollback.
-2. Stop the application. Take a backup of the whole `warmpost-data` volume.
-   Include `/var/lib/warmpost/hosted.sqlite3` and any SQLite sidecar files in
-   the snapshot. Keep the backup private.
-3. Redeploy the new application with the same persistent volume and the
-   current `WARMPOST_DEVICE_TOKEN`. On first start, the server assigns
-   submitted jobs to **Default printer** and stores a digest of the current
-   token. Keep the existing receiver provisioned with that token.
-4. Sign in and confirm that **Default printer** and the existing jobs
-   appear. Verify delivery through the original receiver before adding
-   another printer.
-5. Remove `WARMPOST_DEVICE_TOKEN` from the application’s runtime
-   environment after verification. The server uses the stored token digest
-   for this printer on subsequent starts and after rotation.
+This installation deliberately starts fresh, as agreed. Existing accounts,
+printers, connections and queued jobs are not migrated.
 
-## Verify after deployment
+1. Keep the existing volume mounted at `/var/lib/warmpost`. Set
+   `WARMPOST_DATA=/var/lib/warmpost/email-accounts-v1`. This uses a new directory
+   **inside** that volume; renaming or deleting the volume is unnecessary.
+   No migration or backup of the disposable test installation is required.
+2. Add the authentication and Resend runtime variables above. Remove obsolete
+   `WARMPOST_OIDC_ISSUER`, `WARMPOST_OIDC_CLIENT_ID` and
+   `WARMPOST_OIDC_CLIENT_SECRET` from Warmpost’s application variables.
+3. Deploy the Better Auth revision and verify the image healthcheck.
+4. Open Warmpost, enter an email, enter the received code and add your name.
+5. Add each printer and provision its new one-time device token over USB. Old
+   printer credentials and invitation links belong to the previous installation
+   and cannot be reused. See [receiver setup](../receiver/README.md).
+6. Create a fresh invitation and test it with a second email address. Signing in
+   must preserve the invitation; only **Accept invitation** grants sending access.
 
-1. Open the public HTTPS URL and verify that `GET /healthz` returns HTTP 200.
-   The main page asks for the shared password.
-2. With a printer registered and its receiver offline, select that printer
-   in the print preview and queue a test post. If another printer is
-   registered, leave its receiver online. Verify that the job remains
-   queued for the offline printer. Cancel the test job.
-3. Redeploy with the same volume. Verify that the printer and the cancelled
-   test job still appear.
-4. Bring the intended receiver online and check **Last receiver contact** under
-   **Printers**. Send a test post to that printer and check the paper
-   against the preview. **Sent to printer** records the transfer. The paper
-   confirms the physical result.
+Warmpost no longer depends on `id.jobi.is`. You can stop its separate Pocket ID
+service after verifying the new sign-in flow, or use it for other applications.
+Do not redirect its authentication URLs into Warmpost.
 
-## Roll back the upgrade
+## Sessions and storage
 
-1. Stop the application and disconnect the receivers from the relay.
-2. Save a separate snapshot of the upgraded volume before restoring any
-   data. Review job outcomes since the pre-upgrade backup, including any
-   work that might already have printed.
+Better Auth stores verified identities, encrypted OTPs and sessions in `auth.sqlite`.
+The Rust service stores account mappings, printers, connections and deliveries in
+`hosted.sqlite3`. They share the selected persistent data directory but remain
+separate databases. Both are required when restoring the application.
 
-> [!WARNING]
-> Restoring the pre-upgrade volume replaces the queue and job history with
-> their state at the time of the backup.
+The browser receives an HttpOnly authentication cookie. The Rust service checks
+Better Auth’s database-backed session on each authenticated request and maps the
+stable user ID to the Warmpost account. The email address is not an account key.
+Mutations require Warmpost’s same-origin and session-bound CSRF checks. Sign-out
+revokes the Better Auth session; there is no separate Pocket ID session to end.
+If authentication is unavailable, protected requests fail closed.
 
-3. Restore the pre-upgrade volume backup and the previous image and runtime
-   settings, including `WARMPOST_DEVICE_TOKEN`. Make the restored data
-   writable by UID and GID `10001`.
-4. Start the previous release with the original receiver still
-   disconnected. Review the restored queue and cancel jobs that may have
-   already printed. If the original receiver’s token changed after migration,
-   provision the receiver with the restored token over USB and preserve the
-   delivery journal. [Receiver USB setup](../receiver/README.md)
-5. Reconnect the original receiver, send a test post and check the paper.
+Codes expire five minutes after the latest send request and cannot be reused after sign-in. Resending an unused, valid code sends the same code again, so a delayed email or failed resend does not invalidate the code already received. New users are created only
+when a valid sign-in code is consumed. The name step completes their profile.
+There is no password, passkey requirement, separate verification link, or
+cross-site sign-in page.
+
+## Deployment acceptance checks
+
+1. Verify public HTTPS, health, signup, returning sign-in, email delivery, expired
+   and incorrect codes, reload during code entry, and sign-out. Verify an
+   invitation survives signup and still requires explicit acceptance.
+2. Use two ordinary accounts. Confirm only the owner can manage a printer, invite
+   acceptance grants one-way sending, and neither account can read the other’s
+   private preview or other recipients.
+3. Send to several connections with one receiver offline. Verify independent
+   outcomes and an unchanged audience when retrying the same submission. Add
+   another connection afterwards; it must not receive that earlier post.
+4. Pause a printer and set allowed hours. Queue work, resume during allowed hours
+   and verify paper. Revoke a sender before authorisation and confirm waiting work
+   is cancelled. Output already authorised cannot be recalled.
+5. Replace a hardware credential. Confirm old credentials fail, connections and
+   settings remain, and uncertain work is held for inspection. Delete a printer
+   and check that its token and invitations fail.
+6. Redeploy with the same data directory and check accounts, sessions, connections
+   and settings persist. Verify expired waiting deliveries do not print.
+
+**Sent to printer** records a Bluetooth transfer, not visual proof of paper.
+Physical output, real email delivery and Coolify routing must be checked on the
+actual deployment. The isolated prototype’s local test inbox is excluded from
+the production image and is never exposed by the production authentication service.
+
+## Backups and rollback
+
+Stop writes before taking a complete SQLite volume snapshot, including sidecar
+files. Back up the data directory and both runtime secrets privately. Restore the
+authentication and application databases together. Do not replace a live queue
+with an old snapshot while receivers are connected: it can resurrect previously
+printed work. Disconnect receivers, review outcomes and cancel any restored work
+that may already have printed before reconnecting.

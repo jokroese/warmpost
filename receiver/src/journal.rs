@@ -104,6 +104,37 @@ mod tests {
     }
 
     #[test]
+    fn reboot_requires_reconciliation_until_the_policy_denial_is_durable() {
+        use crate::delivery::ReportOutcome;
+
+        let received = record(0, State::Received).encode();
+        let attempting = record(1, State::Attempting).encode();
+        let (_, pending) = recover(&received, &attempting).unwrap().unwrap();
+        assert_eq!(pending.state.interrupted_attempt(), Some(State::Uncertain));
+        assert_eq!(
+            pending.state.after_print_error(true),
+            Some(State::Uncertain)
+        );
+
+        for (code, decision) in [(409, b"deferred".as_slice()), (410, b"cancelled")] {
+            let denial =
+                ReportOutcome::from_status(State::Attempting, code, Some(decision)).unwrap();
+            let denied = record(2, denial.journal_update().unwrap());
+            let encoded = denied.encode();
+
+            // A power cut while persisting the denial keeps the old pending attempt.
+            let mut interrupted = [0xff; SLOT_BYTES];
+            interrupted[..60].copy_from_slice(&encoded[..60]);
+            assert_eq!(recover(&interrupted, &attempting), Ok(Some((1, pending))));
+
+            let (_, restored) = recover(&encoded, &attempting).unwrap().unwrap();
+            assert_eq!(restored, denied);
+            assert_eq!(restored.state.interrupted_attempt(), None);
+            assert_eq!(restored.state.after_print_error(true), None);
+        }
+    }
+
+    #[test]
     fn refuses_ambiguous_journal() {
         assert_eq!(recover(&[0xff; SLOT_BYTES], &[0xff; SLOT_BYTES]), Ok(None));
         assert_eq!(

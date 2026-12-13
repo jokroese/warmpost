@@ -1,0 +1,21 @@
+{
+  "name": "warmpost-auth-prototype",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.6",
+  "engines": { "node": ">=24.15 <25" },
+  "scripts": {
+    "build": "vite build",
+    "start": "node server.mjs",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit",
+    "test": "node --test server.test.mjs"
+  },
+  "dependencies": { "better-auth": "1.7.30", "svelte": "5.55.1" },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "6.2.1",
+    "@tsconfig/svelte": "5.0.8",
+    "svelte-check": "4.4.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

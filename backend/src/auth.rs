@@ -1,38 +1,66 @@
 use std::{
     collections::VecDeque,
-    io::{self, Read},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
-use axum::http::{HeaderMap, HeaderValue, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use rand::{RngCore, rngs::OsRng};
-use serde::Serialize;
+use reqwest::{Client, Method, Response, Url, redirect::Policy};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::{ApiError, Result};
 
-const COOKIE: &str = "__Host-warmpost";
-pub const SESSION_SECONDS: i64 = 12 * 3600;
+pub const ISSUER: &str = "better-auth";
+const MAX_SESSION_BODY: usize = 16 * 1024;
 
 pub struct Auth {
-    pub origin: HeaderValue,
-    pub password_hash: String,
+    origin: HeaderValue,
     key: [u8; 32],
+    provider: Url,
+    client: Client,
 }
 
 #[derive(Serialize)]
 pub struct Session {
     pub csrf_token: String,
-    #[serde(skip)]
-    pub key: [u8; 32],
+    pub account_id: String,
+    pub account_name: String,
+}
+
+pub struct VerifiedSession {
+    pub csrf_token: String,
+    pub subject: String,
+    pub account_name: String,
+}
+
+#[derive(Deserialize)]
+struct ProviderResponse {
+    session: ProviderSession,
+    user: ProviderUser,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderSession {
+    id: String,
+    user_id: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderUser {
+    id: String,
+    email_verified: bool,
+    name: String,
 }
 
 impl Auth {
-    pub fn new(origin: &str, password_hash: String, session_secret: &str) -> anyhow::Result<Self> {
+    pub fn new(origin: &str, session_secret: &str, provider: &str) -> anyhow::Result<Self> {
         let uri: Uri = origin.parse()?;
         let is_loopback = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
         let authority = uri
@@ -44,23 +72,35 @@ impl Auth {
                 && !authority.as_str().contains('@'),
             "WARMPOST_ORIGIN must be an HTTPS browser origin without a path or trailing slash (HTTP allowed for localhost)"
         );
-        let hash = PasswordHash::new(&password_hash)
-            .map_err(|_| anyhow::anyhow!("invalid WARMPOST_PASSWORD_HASH"))?;
-        anyhow::ensure!(
-            hash.algorithm.as_str() == "argon2id"
-                && hash.salt.is_some()
-                && hash.hash.is_some()
-                && argon2::Params::try_from(&hash).is_ok(),
-            "WARMPOST_PASSWORD_HASH must contain an Argon2id PHC hash"
-        );
         let mut key = [0; 32];
         hex::decode_to_slice(session_secret, &mut key).map_err(|_| {
             anyhow::anyhow!("WARMPOST_SESSION_SECRET must contain 64 hexadecimal digits")
         })?;
+        let provider = Url::parse(provider)?;
+        let provider_loopback = matches!(
+            provider.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        );
+        anyhow::ensure!(
+            (provider.scheme() == "https" || provider_loopback && provider.scheme() == "http")
+                && provider.host().is_some()
+                && provider.path() == "/"
+                && provider.username().is_empty()
+                && provider.password().is_none()
+                && provider.query().is_none()
+                && provider.fragment().is_none(),
+            "WARMPOST_AUTH_URL must be an HTTPS origin or an HTTP loopback origin"
+        );
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
         Ok(Self {
             origin: origin.parse()?,
-            password_hash,
             key,
+            provider,
+            client,
         })
     }
 
@@ -81,36 +121,93 @@ impl Auth {
             .map_err(|_| ApiError::unauthorised("Device authentication required."))
     }
 
-    pub fn mint(&self) -> (Session, HeaderValue) {
-        let mut token = [0_u8; 32];
-        OsRng.fill_bytes(&mut token);
-        let cookie = format!(
-            "{COOKIE}={}; Max-Age={SESSION_SECONDS}; Path=/; Secure; HttpOnly; SameSite=Strict",
-            hex::encode(token)
-        );
-        (self.session(&token), cookie.parse().expect("valid header"))
+    pub async fn verify(&self, headers: &HeaderMap) -> Result<VerifiedSession> {
+        let mut response = self
+            .provider_request(
+                Method::GET,
+                "/api/auth/get-session?disableCookieCache=true&disableRefresh=true",
+                headers,
+            )
+            .await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| provider_unavailable())? {
+            if body.len() + chunk.len() > MAX_SESSION_BODY {
+                return Err(invalid_provider_response());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let ProviderResponse { session, user } =
+            serde_json::from_slice::<Option<ProviderResponse>>(&body)
+                .map_err(|_| invalid_provider_response())?
+                .ok_or_else(sign_in_required)?;
+        let expires_at = DateTime::parse_from_rfc3339(&session.expires_at)
+            .map_err(|_| invalid_provider_response())?;
+        if !valid_id(&session.id) || !valid_id(&user.id) || session.user_id != user.id {
+            return Err(invalid_provider_response());
+        }
+        if !user.email_verified || expires_at <= DateTime::<Utc>::from(SystemTime::now()) {
+            return Err(sign_in_required());
+        }
+        let name: String = user
+            .name
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        Ok(VerifiedSession {
+            csrf_token: self.csrf_token(&session.id),
+            subject: user.id,
+            account_name: name.trim().chars().take(120).collect(),
+        })
     }
 
-    pub fn read_session(&self, headers: &HeaderMap) -> Result<Session> {
-        let token = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|cookies| cookies.split(';'))
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .find_map(|(name, token)| (name == COOKIE).then_some(token))
-            .ok_or_else(|| ApiError::unauthorised("Sign in to continue."))?;
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(token, &mut bytes)
-            .map_err(|_| ApiError::unauthorised("Sign in to continue."))?;
-        Ok(self.session(&bytes))
+    pub async fn sign_out(&self, headers: &HeaderMap) -> Result<HeaderMap> {
+        let response = self
+            .provider_request(Method::POST, "/api/auth/sign-out", headers)
+            .await?;
+        let mut headers = HeaderMap::new();
+        for value in response.headers().get_all(header::SET_COOKIE) {
+            headers.append(header::SET_COOKIE, value.clone());
+        }
+        Ok(headers)
     }
 
-    pub fn check_csrf(&self, headers: &HeaderMap, session: &Session) -> Result<()> {
+    async fn provider_request(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<Response> {
+        if !headers.contains_key(header::COOKIE) {
+            return Err(sign_in_required());
+        }
+        let url = self
+            .provider
+            .join(path)
+            .expect("fixed Better Auth endpoint");
+        let mut upstream = self.client.request(method.clone(), url);
+        for value in headers.get_all(header::COOKIE) {
+            let mut cookie = value.clone();
+            cookie.set_sensitive(true);
+            upstream = upstream.header(header::COOKIE, cookie);
+        }
+        if method == Method::POST {
+            upstream = upstream
+                .header(header::ORIGIN, self.origin.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body("{}");
+        }
+        let response = upstream.send().await.map_err(|_| provider_unavailable())?;
+        if !response.status().is_success() {
+            return Err(provider_unavailable());
+        }
+        Ok(response)
+    }
+
+    pub fn check_csrf(&self, headers: &HeaderMap, token: &str) -> Result<()> {
         self.check_origin(headers)?;
         let valid = headers
             .get("x-csrf-token")
-            .is_some_and(|value| bool::from(value.as_bytes().ct_eq(session.csrf_token.as_bytes())));
+            .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())));
         if !valid {
             return Err(ApiError::forbidden(
                 "The session could not verify this request.",
@@ -119,51 +216,31 @@ impl Auth {
         Ok(())
     }
 
-    fn session(&self, token: &[u8; 32]) -> Session {
-        Session {
-            key: self.mac(b"session", token),
-            csrf_token: hex::encode(self.mac(b"csrf", token)),
-        }
-    }
-
-    fn mac(&self, purpose: &[u8], token: &[u8; 32]) -> [u8; 32] {
+    pub(crate) fn csrf_token(&self, session_id: &str) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("valid HMAC key");
-        mac.update(purpose);
-        mac.update(token);
-        mac.finalize().into_bytes().into()
+        mac.update(b"warmpost/better-auth/csrf\0");
+        mac.update(session_id.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
     }
 }
 
-pub fn expired_cookie() -> HeaderValue {
-    HeaderValue::from_static(
-        "__Host-warmpost=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict",
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 255 && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn sign_in_required() -> ApiError {
+    ApiError::unauthorised("Sign in to continue.")
+}
+
+fn provider_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Sign-in is unavailable. Try again shortly.",
     )
 }
 
-pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
-    password.len() <= 1024
-        && PasswordHash::new(encoded_hash).is_ok_and(|hash| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &hash)
-                .is_ok()
-        })
-}
-
-pub fn hash_password() -> anyhow::Result<()> {
-    let mut password = String::new();
-    io::stdin().take(1027).read_to_string(&mut password)?;
-    let password = password.strip_suffix('\n').unwrap_or(&password);
-    let password = password.strip_suffix('\r').unwrap_or(password);
-    anyhow::ensure!(
-        (1..=1024).contains(&password.len()),
-        "Enter a password of 1 to 1024 bytes."
-    );
-    let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| anyhow::anyhow!("could not hash password"))?;
-    println!("{hash}");
-    Ok(())
+fn invalid_provider_response() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "Sign-in could not be verified.")
 }
 
 pub struct RateLimit {

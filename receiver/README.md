@@ -74,7 +74,7 @@ with the printer switched off and on, and record the printed address and
 clients and leave loaded continuous paper in place. The receiver never
 selects the printer by name or signal strength.
 
-Sign in to the relay with the shared web password. Open **Printers**, enter
+Sign in to your Warmpost account. Open **Printers**, enter
 a name for the PD01 and select **Add printer**. Copy the one-time device
 token for the receiver assigned to that printer.
 
@@ -112,13 +112,13 @@ Send a test post to that printer and check the paper against the preview.
 
 ## Rotate a device token
 
-Wait for any active print job to finish if the receiver is still reachable.
+Wait for any active print job to finish if the receiver is still reachable. Rotation also supports replacement hardware: the printer’s connections and receiving settings survive, safe waiting work remains queued, and already authorised or uncertain work is held rather than repeated. The old credential stops working immediately.
 
 > [!WARNING]
 > Token rotation invalidates the current token immediately. The receiver needs
 > the replacement token to resume polling and report delivery outcomes.
 
-1. Open **Printers** and select **Rotate token** for the printer.
+1. Open **Printers** and select **Replace receiver credential** for the printer.
 2. Copy the replacement token from the one-time notice into the `token`
    field of that receiver’s existing provisioning JSON.
 3. Connect the same receiver over USB and run
@@ -129,6 +129,10 @@ Wait for any active print job to finish if the receiver is still reachable.
    printer.
 
 ## Delivery behaviour
+
+This release requires protocol 2 on every claim, report and status request. Old firmware receives HTTP 426 and cannot print from this server. A final `attempting` acknowledgement is the printing authorisation: 204 with `X-Warmpost-Decision: authorised` permits output once; 409 with `X-Warmpost-Decision: deferred` defers it; 410 with `X-Warmpost-Decision: cancelled` closes it. Untagged acknowledgements, errors and lost responses never permit output. An authenticated, tagged `unrelated` status closes a journal entry belonging to a previous printer registration.
+
+The receiver reconciles durable local records with authenticated delivery status before resuming. Deferred and closed journal records preserve evidence without retrying stale work. Weekly hours, pause, limits, expiry and permissions are checked again immediately before authorisation. Changes cannot recall a print already authorised.
 
 The receiver gets DHCP and makes a bounded SNTP request for its initial TLS
 clock. It checks the reply source, nonce and provisioning date floor. SNTP is

@@ -3,6 +3,6 @@ frontend/dist/
 backend/renderer/pkg/
 frontend/src/generated/
 target/
-.data/
+.data*/
 .env
 .DS_Store

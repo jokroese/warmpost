@@ -6,8 +6,11 @@
 **/.env
 **/.env.*
 **/.DS_Store
-**/.data
+**/.data*
 **/node_modules
 **/target
 frontend/dist
 receiver
+
+prototypes
+auth/*.test.mjs

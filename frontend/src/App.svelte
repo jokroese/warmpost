@@ -1,8 +1,12 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import PrinterSharing from "./PrinterSharing.svelte";
+  import AccountEntry, { authClient, pendingCodeKey } from "./AccountEntry.svelte";
 
-  type Screen = "connecting" | "unavailable" | "signed-out" | "signed-in";
-  type Session = { csrf_token: string };
+  type Screen = "connecting" | "unavailable" | "signed-out" | "needs-name" | "signed-in";
+  type Session = { csrf_token: string; account_id: string; account_name: string };
+  type InvitationPreview = { printer_name: string; owner_name: string; expires: number };
+  type Submission = { preview_id: string; printer_ids: string[]; all: boolean; idempotency_key: string };
   type Printer = {
     id: string;
     name: string;
@@ -14,6 +18,7 @@
     id: string;
     printer_id: string;
     printer_name: string;
+    author_name: string;
     created: number;
     state: string;
     detail: string;
@@ -46,10 +51,21 @@
   });
 
   let screen: Screen = "connecting";
-  let password = "";
+  let accountName = "";
+  const sessionEnded = "Your session ended. Sign in again to continue.";
+  let inviteToken = "";
+  let invitation: InvitationPreview | null = null;
+  let invitationHeading: HTMLHeadingElement;
+  let inviteError = "";
+  let inviteCanRetry = false;
+  let inviteLoading = false;
+  let inviteAccepted = false;
+  let invitationBusy = false;
   let csrfToken = "";
+  let nextSessionRefresh = 0;
   let text = "";
   let name = "";
+  let composeHeading: HTMLHeadingElement;
   let image: string | null = null;
   let imageName = "";
   let imageInput: HTMLInputElement;
@@ -71,8 +87,14 @@
   let printersLoaded = false;
   let printersRefreshing = false;
   let printersRequest = 0;
-  let selectedPrinterId = "";
-  let pendingPrinter: Printer | null = null;
+  let connections: Printer[] = [];
+  let connectionsError = "";
+  let connectionsRequest = 0;
+  let selectedPrinterIds: string[] = [];
+  let allConnections = false;
+  let pendingSubmission: Submission | null = null;
+  let submissionKey = "";
+  let managingPrinterId = "";
   let newPrinterName = "";
   let editingPrinter: { id: string; name: string } | null = null;
   let issuedToken: PrinterToken | null = null;
@@ -81,7 +103,9 @@
   let tokenStatus = "";
 
   $: enabledPrinters = printers.filter((printer) => printer.enabled);
-  $: destination = pendingPrinter ?? enabledPrinters.find((printer) => printer.id === selectedPrinterId);
+  $: destinations = [...connections, ...enabledPrinters.filter(printer => !connections.some(connection => connection.id === printer.id))];
+  $: missingSelectedIds = selectedPrinterIds.filter(id => !destinations.some(printer => printer.id === id));
+  $: hasAudience = allConnections ? connections.length > 0 : selectedPrinterIds.length > 0 && missingSelectedIds.length === 0;
 
   function errorMessage(failure: unknown) {
     return failure instanceof Error ? failure.message : "Something went wrong. Please try again.";
@@ -98,9 +122,8 @@
     if (response.ok) return response;
 
     if (response.status === 401 && authenticated && token && token === csrfToken) {
-      endSession();
-      error = "Your session ended. Sign in again to continue.";
-      throw new ApiError(401, error);
+      expireSession();
+      throw new ApiError(401, sessionEnded);
     }
 
     const body = await response.json().catch(() => ({}));
@@ -140,9 +163,7 @@
         printers = latest;
         printersError = "";
         printersLoaded = true;
-        if (!pendingPrinter && !latest.some((printer) => printer.id === selectedPrinterId && printer.enabled)) {
-          selectedPrinterId = "";
-        }
+
       }
     } catch {
       if (request === printersRequest) {
@@ -153,11 +174,23 @@
     }
   }
 
-  async function startSession(response: Response) {
+  async function startSession(response: Response, moveFocus: boolean) {
     const session: Session = await response.json();
     csrfToken = session.csrf_token;
+    accountName = session.account_name;
+    try { sessionStorage.removeItem(pendingCodeKey); } catch { /* The form also works without browser storage. */ }
+    if (!accountName.trim()) {
+      screen = "needs-name";
+      return;
+    }
+
     screen = "signed-in";
-    await Promise.all([refreshJobs(), refreshPrinters()]);
+    if (moveFocus) {
+      await tick();
+      if (inviteToken && !inviteError) invitationHeading?.focus();
+      else composeHeading?.focus();
+    }
+    await Promise.all([refreshJobs(), refreshPrinters(), refreshConnections()]);
   }
 
   function endSession() {
@@ -172,8 +205,15 @@
     printersLoaded = false;
     printersRefreshing = false;
     printersError = "";
-    selectedPrinterId = "";
-    pendingPrinter = null;
+    accountName = "";
+    connectionsRequest++;
+    connections = [];
+    connectionsError = "";
+    selectedPrinterIds = [];
+    allConnections = false;
+    pendingSubmission = null;
+    submissionKey = "";
+    managingPrinterId = "";
     newPrinterName = "";
     editingPrinter = null;
     dismissToken();
@@ -183,19 +223,36 @@
     screen = "signed-out";
   }
 
-  async function connect() {
+  function expireSession() {
+    endSession();
+    error = sessionEnded;
+  }
+
+  async function refreshAuthSession() {
+    nextSessionRefresh = Date.now() + 5 * 60 * 1_000;
+    await authClient.getSession({ fetchOptions: { timeout: 10_000 } }).catch(() => undefined);
+  }
+
+  async function connect(moveFocus = false) {
     screen = "connecting";
     error = "";
     try {
-      await startSession(await api("/session", {}, false));
+      await refreshAuthSession();
+      await startSession(await api("/session", {}, false), moveFocus);
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) {
+        csrfToken = "";
         screen = "signed-out";
+        if (moveFocus) error = sessionEnded;
       } else {
         screen = "unavailable";
-        error = errorMessage(failure);
+        error = "Couldn’t check your sign-in. Try again.";
       }
     }
+  }
+
+  function finishSignIn() {
+    void connect(true);
   }
 
   async function run(action: () => Promise<void>) {
@@ -212,21 +269,74 @@
     }
   }
 
-  function signIn(event: SubmitEvent) {
-    event.preventDefault();
-    void run(async () => {
-      const response = await api("/session", {
-        method: "POST",
-        body: JSON.stringify({ password }),
-      }, false);
-      password = "";
-      await startSession(response);
+  async function refreshConnections() {
+    const request = ++connectionsRequest;
+    const session = csrfToken;
+    try {
+      const response = await api("/connections");
+      const latest: Printer[] = await response.json();
+      if (session !== csrfToken || request !== connectionsRequest) return;
+      connections = latest;
+      connectionsError = "";
+    } catch (failure) {
+      if (session === csrfToken && request === connectionsRequest) connectionsError = errorMessage(failure);
+    }
+  }
+
+  async function loadInvitation() {
+    if (!inviteToken || inviteLoading) return;
+    if (!/^[a-f0-9]{64}$/.test(inviteToken)) {
+      inviteError = "This invitation is invalid.";
+      return;
+    }
+
+    inviteLoading = true;
+    inviteError = "";
+    inviteCanRetry = false;
+    try {
+      const response = await api(`/invitations/${encodeURIComponent(inviteToken)}`, {}, false);
+      invitation = await response.json();
+    } catch (failure) {
+      inviteCanRetry = !(failure instanceof ApiError) || failure.status >= 500 || failure.status === 429;
+      inviteError = inviteCanRetry ? "Couldn’t load the invitation. Try again." : errorMessage(failure);
+    } finally {
+      inviteLoading = false;
+    }
+  }
+
+  function acceptInvitation() {
+    return run(async () => {
+      invitationBusy = true;
+      try {
+        await api(`/invitations/${encodeURIComponent(inviteToken)}/accept`, { method: "POST", body: "{}" });
+        inviteAccepted = true;
+        const pageUrl = new URL(window.location.href);
+        pageUrl.searchParams.delete("invite");
+        window.history.replaceState(window.history.state, "", pageUrl);
+        inviteToken = "";
+        await tick();
+        composeHeading?.focus();
+        await refreshConnections();
+        notice = "Connected. You can now send posts to this printer.";
+      } finally { invitationBusy = false; }
     });
+  }
+
+  function changeAudience() {
+    pendingSubmission = null;
+    submissionKey = "";
+    notice = "";
   }
 
   function signOut() {
     return run(async () => {
-      await api("/session", { method: "DELETE" });
+      try {
+        const { error: signOutError } = await authClient.signOut();
+        if (signOutError && signOutError.status !== 401) throw new Error();
+      } catch {
+        throw new Error("Couldn’t sign out. Try again.");
+      }
+
       endSession();
     });
   }
@@ -234,6 +344,8 @@
   function invalidate() {
     rendered = null;
     previewId = "";
+    pendingSubmission = null;
+    submissionKey = "";
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = "";
     notice = "";
@@ -312,42 +424,40 @@
 
   function send() {
     const raster = rendered;
-    const printer = destination;
-    if (!raster || !printer) return;
+    if (!raster || (!pendingSubmission && !hasAudience)) return;
     return run(async () => {
-      const token = csrfToken;
+      const session = csrfToken;
       if (!previewId) {
         const response = await api("/previews", {
           method: "POST",
           body: JSON.stringify({ version: 1, height: raster.height, raster: encodeRaster(raster.packed) }),
         });
         const draft: { id: string } = await response.json();
-        if (token !== csrfToken) return;
+        if (session !== csrfToken) return;
         previewId = draft.id;
       }
+      if (!submissionKey) submissionKey = crypto.randomUUID();
+      const submission = pendingSubmission ?? { preview_id: previewId, printer_ids: allConnections ? [] : [...selectedPrinterIds].sort(), all: allConnections, idempotency_key: submissionKey };
+      pendingSubmission = submission;
       try {
-        await api("/jobs", {
-          method: "POST",
-          body: JSON.stringify({ preview_id: previewId, printer_id: printer.id }),
-        });
+        await api("/jobs", { method: "POST", body: JSON.stringify(submission) });
       } catch (failure) {
-        if (token !== csrfToken) return;
+        if (session !== csrfToken) return;
         if (failure instanceof ApiError && failure.status < 500 && failure.status !== 408) {
-          pendingPrinter = null;
-          if (failure.status === 404) previewId = "";
-          await refreshPrinters();
+          pendingSubmission = null;
+          await Promise.all([refreshConnections(), refreshPrinters()]);
           throw failure;
         }
-        pendingPrinter = printer;
-        selectedPrinterId = printer.id;
+        error = "Warmpost could not confirm submission. Retry safely with the same post and audience.";
         return;
       }
-      if (token !== csrfToken) return;
-      pendingPrinter = null;
-      selectedPrinterId = "";
+      if (session !== csrfToken) return;
+      pendingSubmission = null;
+      selectedPrinterIds = [];
+      allConnections = false;
       text = "";
       removeImage();
-      notice = `Post submitted to ${printer.name}.`;
+      notice = "Post submitted. Track delivery below.";
       await refreshJobs();
     });
   }
@@ -411,7 +521,7 @@
   }
 
   function rotateToken(printer: Printer) {
-    if (issuedToken || !window.confirm(`Rotate the token for ${printer.name}? The receiver will need the new token.`)) {
+    if (issuedToken || !window.confirm(`Replace the receiver credential for ${printer.name}? The old credential will stop working immediately. Connections and print settings will stay with this printer.`)) {
       return;
     }
     return run(async () => {
@@ -419,6 +529,18 @@
         method: "POST",
         body: JSON.stringify({}),
       }));
+    });
+  }
+
+  function deletePrinter(printer: Printer) {
+    if (!window.confirm(`Delete ${printer.name}? This removes its connections and stops future delivery. This cannot be undone.`)) return;
+    return run(async () => {
+      await api(`/printers/${printer.id}`, { method: "DELETE" });
+      if (issuedToken?.id === printer.id) dismissToken();
+      managingPrinterId = "";
+      selectedPrinterIds = selectedPrinterIds.filter(id => id !== printer.id);
+      await Promise.all([refreshPrinters(), refreshConnections(), refreshJobs()]);
+      notice = "Printer deleted.";
     });
   }
 
@@ -432,11 +554,31 @@
 
   onMount(() => {
     renderer = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
+    const pageUrl = new URL(window.location.href);
+    inviteToken = pageUrl.searchParams.get("invite") ?? "";
+    try {
+      if (!pageUrl.searchParams.has("invite")) {
+        const saved = JSON.parse(sessionStorage.getItem("warmpost-signin-invitation") ?? "null");
+        if (saved && /^[a-f0-9]{64}$/.test(saved.token) && Date.now() - saved.saved < 24 * 60 * 60 * 1000) inviteToken = saved.token;
+      }
+      sessionStorage.removeItem("warmpost-signin-invitation");
+      sessionStorage.removeItem("warmpost-account-setup");
+    } catch { /* Invalid or unavailable retry context is ignored. */ }
+    pageUrl.searchParams.delete("signin_error");
+    if (inviteToken) pageUrl.searchParams.set("invite", inviteToken);
+    if (pageUrl.href !== window.location.href) {
+      window.history.replaceState(window.history.state, "", pageUrl);
+    }
+    if (inviteToken) void loadInvitation();
     void connect();
     const timer = setInterval(() => {
-      if (screen !== "signed-in" || busy) return;
+      if (busy) return;
+      if ((screen === "signed-in" || screen === "needs-name") && !document.hidden && Date.now() >= nextSessionRefresh) {
+        void refreshAuthSession();
+      }
+      if (screen !== "signed-in") return;
       if (!jobsRefreshing) void refreshJobs();
-      if (!printersRefreshing) void refreshPrinters();
+      if (!printersRefreshing) { void refreshPrinters(); void refreshConnections(); }
     }, 3000);
     return () => {
       clearInterval(timer);
@@ -446,7 +588,7 @@
   });
 </script>
 
-<svelte:head><title>Warmpost</title></svelte:head>
+<svelte:head><title>Warmpost</title><meta name="referrer" content="no-referrer" /></svelte:head>
 
 <main>
   <header>
@@ -454,36 +596,48 @@
       <h1>Warmpost</h1>
     </div>
     {#if screen === "signed-in"}
-      <button type="button" disabled={busy} onclick={signOut}>Sign out</button>
+      <div><span>{accountName}</span> <button type="button" disabled={busy} onclick={signOut}>Sign out</button></div>
     {/if}
   </header>
 
   {#if error}<p role="alert">{error}</p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
 
+  {#if inviteToken || inviteAccepted}
+    <section class="invitation" aria-labelledby="invitation-title">
+      <h2 id="invitation-title" tabindex="-1" bind:this={invitationHeading}>Printer invitation</h2>
+      {#if inviteError}
+        <p role="alert">{inviteError}</p>
+        {#if inviteCanRetry}<button type="button" onclick={loadInvitation}>Retry invitation</button>{/if}
+      {:else if invitation}
+        <p><strong>{invitation.owner_name}</strong> invited you to send posts to <strong>{invitation.printer_name}</strong>.</p>
+        {#if inviteAccepted}<p>Invitation accepted.</p>
+        {:else if screen === "signed-in"}<button type="button" disabled={busy || invitationBusy} onclick={acceptInvitation}>Accept invitation</button>
+        {:else if screen === "signed-out"}<p>Sign in to accept the invitation.</p>
+        {:else if screen === "needs-name"}<p>Add your name to continue to the invitation.</p>{/if}
+      {:else}<p role="status">Loading invitation…</p>{/if}
+    </section>
+  {/if}
+
   {#if screen === "connecting"}
     <p role="status">Connecting…</p>
   {:else if screen === "unavailable"}
-    <button type="button" onclick={connect}>Try again</button>
-  {:else if screen === "signed-out"}
-    <form class="sign-in" onsubmit={signIn}>
-      <h2>Sign in</h2>
-      <label for="password">Shared password</label>
-      <input
-        id="password"
-        type="password"
-        autocomplete="current-password"
-        bind:value={password}
-        disabled={busy}
-        required
+    <button type="button" onclick={finishSignIn}>Try again</button>
+  {:else if screen === "signed-out" || screen === "needs-name"}
+    {#key screen}
+      <AccountEntry
+        needsName={screen === "needs-name"}
+        signingOut={busy}
+        onAuthenticated={finishSignIn}
+        onSessionExpired={expireSession}
+        onSignOut={signOut}
       />
-      <button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
-    </form>
+    {/key}
   {:else}
     <div class="workspace">
       <section aria-labelledby="compose-title">
-        <h2 id="compose-title">Compose a post</h2>
-        <fieldset disabled={busy || pendingPrinter !== null}>
+        <h2 id="compose-title" tabindex="-1" bind:this={composeHeading}>Compose a post</h2>
+        <fieldset disabled={busy || pendingSubmission !== null}>
           <label for="message">Text</label>
           <textarea id="message" rows="8" bind:value={text} oninput={invalidate}></textarea>
           <label for="photo">Image (optional, up to 5 MB)</label>
@@ -508,7 +662,7 @@
         </fieldset>
         <button
           type="button"
-          disabled={busy || pendingPrinter !== null || (!text.trim() && !image)}
+          disabled={busy || pendingSubmission !== null || (!text.trim() && !image)}
           onclick={preview}
         >
           Preview
@@ -518,31 +672,27 @@
         <section aria-labelledby="preview-title">
           <h2 id="preview-title" tabindex="-1" bind:this={previewHeading}>Print preview</h2>
           <img class="preview" src={previewUrl} alt="Black-and-white print preview" width="384" />
-          <label for="destination">Printer</label>
-          <select
-            id="destination"
-            bind:value={selectedPrinterId}
-            disabled={busy || pendingPrinter !== null || !enabledPrinters.length}
-          >
-            {#if pendingPrinter}
-              <option value={pendingPrinter.id}>{pendingPrinter.name}</option>
-            {:else}
-              <option value="" disabled>Choose a printer</option>
-              {#each enabledPrinters as printer (printer.id)}
-                <option value={printer.id}>{printer.name}</option>
+          <fieldset class="audience" disabled={busy || pendingSubmission !== null}>
+            <legend>Send to</legend>
+            <label class="choice"><input type="checkbox" bind:checked={allConnections} onchange={changeAudience} /> All connections</label>
+            <p>All connections sends to printers whose owners have allowed you. Your own printers are included only when selected below.</p>
+            {#if !allConnections}
+              {#each destinations as printer (printer.id)}
+                <label class="choice"><input type="checkbox" bind:group={selectedPrinterIds} value={printer.id} onchange={changeAudience} /> {printer.name}{printers.some(owned => owned.id === printer.id) ? " (your printer)" : ""}</label>
+              {/each}
+              {#each missingSelectedIds as id (id)}
+                <label class="choice"><input type="checkbox" bind:group={selectedPrinterIds} value={id} onchange={changeAudience} /> Unavailable printer (remove from selection)</label>
               {/each}
             {/if}
-          </select>
-          {#if pendingPrinter}
-            <p role="alert">Warmpost could not confirm whether this post was queued.</p>
-          {:else if printersLoaded && !enabledPrinters.length}
-            <p>Add or enable a printer before sending.</p>
-          {:else if !printersLoaded}
-            <p role="status">{printersError || "Loading printers…"}</p>
+          </fieldset>
+          {#if connectionsError}<p role="status">Connections could not be refreshed: {connectionsError}</p>{/if}
+          {#if pendingSubmission}
+            <p role="alert">Submission is unconfirmed. Retry to check the same submission without creating a second post.</p>
+          {:else if printersLoaded && !destinations.length}
+            <p>Accept an invitation or add a printer to start sending.</p>
           {/if}
-          <button type="button" disabled={busy || !destination} onclick={send}>
-            {pendingPrinter ? "Retry submission" : destination ? `Send to ${destination.name}` : "Send"}
-          </button>
+          <p>Undelivered posts expire after seven days.</p>
+          <button type="button" disabled={busy || (!hasAudience && !pendingSubmission)} onclick={send}>{pendingSubmission ? "Retry submission" : "Send post"}</button>
         </section>
       {/if}
     </div>
@@ -554,12 +704,11 @@
         <ul>
           {#each jobs as job (job.id)}
             <li>
-              <strong>{job.printer_name}</strong> ·
+              <strong>{job.printer_name}</strong> · From {job.author_name} ·
               <time datetime={new Date(job.created * 1000).toISOString()}>
                 {dateFormat.format(job.created * 1000)}
               </time>
               · {jobLabels[job.state] || job.state}
-              {#if job.state === "uncertain" && !job.can_resolve} · Checked{/if}
               {#if job.detail}<p>{job.detail}</p>{/if}
               {#if job.can_cancel}
                 <button type="button" disabled={busy} onclick={() => updateJob(job.id, "cancel")}>
@@ -649,8 +798,11 @@
                 {printer.enabled ? "Disable" : "Enable"}
               </button>
               <button type="button" disabled={busy || issuedToken !== null} onclick={() => rotateToken(printer)}>
-                Rotate token
+                Replace receiver credential
               </button>
+              <button type="button" disabled={busy} onclick={() => (managingPrinterId = managingPrinterId === printer.id ? "" : printer.id)} aria-expanded={managingPrinterId === printer.id}>Sharing and print settings</button>
+              <button type="button" disabled={busy} onclick={() => deletePrinter(printer)}>Delete printer</button>
+              {#if managingPrinterId === printer.id}<PrinterSharing printerId={printer.id} {api} />{/if}
             </li>
           {/each}
         </ul>

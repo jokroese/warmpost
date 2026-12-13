@@ -1,0 +1,15 @@
+{
+  "name": "warmpost-auth",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.6",
+  "engines": { "node": ">=24.21 <25" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "better-auth": "1.7.30",
+    "proxy-addr": "2.0.8"
+  }
+}
