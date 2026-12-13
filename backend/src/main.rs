@@ -12,7 +12,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -20,6 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::stream;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -233,6 +234,7 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         )
         .route("/api/printers/{id}/rotate", post(rotate_printer))
         .route("/api/device/claim", post(claim))
+        .route("/api/device/events", get(device_events))
         .route("/api/device/jobs/{id}/report", post(report))
         .route("/api/device/jobs/{id}/status", post(delivery_status))
         .route_service("/", ServeFile::new(static_dir.join("index.html")))
@@ -603,6 +605,79 @@ async fn claim(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Respon
             value.parse().map_err(|_| ApiError::internal())?,
         );
     }
+    Ok(response)
+}
+
+async fn device_events(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
+    let token = app.auth.device_token(&headers)?.to_owned();
+    check_device_protocol(&headers)?;
+    let store = app.store.clone();
+    let device = blocking(move || store.device_printer(&token, now())).await?;
+
+    // This stream carries hints only. It never claims or authorises a delivery. Check at
+    // connection time to close the claim-to-subscribe race, then periodically while idle.
+    let events = stream::unfold(
+        (app, device, tokio::time::Instant::now(), true, false, false),
+        |(app, mut device, mut last_keepalive, mut first_check, done, connected)| async move {
+            if done {
+                return None;
+            }
+            if !connected {
+                return Some((
+                    Ok::<_, std::convert::Infallible>(Bytes::from_static(b": connected\n\n")),
+                    (app, device, last_keepalive, first_check, false, true),
+                ));
+            }
+            loop {
+                if !first_check {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                first_check = false;
+
+                let store = app.store.clone();
+                let available = blocking(move || {
+                    let available = store.has_claimable_delivery(&device, now())?;
+                    Ok((available, device))
+                })
+                .await;
+                match available {
+                    Ok((true, device)) => {
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                                b"event: work\ndata: available\n\n",
+                            )),
+                            (app, device, last_keepalive, first_check, true, true),
+                        ));
+                    }
+                    Ok((false, returned_device)) => device = returned_device,
+                    Err(_) => return None,
+                }
+
+                if tokio::time::Instant::now().duration_since(last_keepalive)
+                    >= Duration::from_secs(20)
+                {
+                    last_keepalive = tokio::time::Instant::now();
+                    return Some((
+                        Ok(Bytes::from_static(b": keepalive\n\n")),
+                        (app, device, last_keepalive, first_check, false, true),
+                    ));
+                }
+            }
+        },
+    );
+    let mut response = Response::new(Body::from_stream(events));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, no-transform"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     Ok(response)
 }
 

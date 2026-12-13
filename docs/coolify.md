@@ -138,6 +138,26 @@ Physical output, real email delivery and Coolify routing must be checked on the
 actual deployment. The isolated prototype’s local test inbox is excluded from
 the production image and is never exposed by the production authentication service.
 
+## Receiver notification streaming
+
+`GET /api/device/events` is an authenticated SSE endpoint for receivers. Keep
+response buffering and caching disabled on this route through every proxy.
+The application sends `Cache-Control: no-cache, no-store, no-transform` and
+`X-Accel-Buffering: no`, an initial comment to flush headers, and idle comment
+heartbeats every 20 seconds. The Node proxy streams the response and retains
+its 30-second upstream inactivity timeout; ingress timeouts must leave room
+for those heartbeats. Verify the complete public HTTPS path after deployment,
+including Cloudflare if enabled: headers and the initial comment must arrive
+promptly, and subsequent comments must arrive incrementally.
+
+Deploy the server before flashing receivers where practical. Existing
+protocol-2 receivers can continue using the claim endpoint. New firmware
+falls back to timed claim retries when streaming is unavailable, and performs
+five-minute reconciliation even on a healthy stream. No database migration or
+additional broker is required. Check a post sent during an idle connection,
+server restart, credential rotation and a queued post becoming eligible at
+its allowed printing time.
+
 ## Backups and rollback
 
 Stop writes before taking a complete SQLite volume snapshot, including sidecar

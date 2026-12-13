@@ -4,11 +4,11 @@
 mod clock;
 mod printer;
 mod provision;
+mod radio_power;
 mod relay;
 mod storage;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
 use embassy_net::{Runner, StackResources};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_backtrace as _;
@@ -24,7 +24,7 @@ use esp_hal::{
 use esp_println::println;
 use esp_radio::{
     ble::controller::BleConnector,
-    wifi::{Config, ControllerConfig, Interface, WifiController, sta::StationConfig},
+    wifi::{Config, ControllerConfig, Interface, PowerSaveMode, sta::StationConfig},
 };
 use esp_storage::FlashStorage;
 use mbedtls_rs::Tls;
@@ -36,17 +36,19 @@ use warmpost_receiver::{
     journal::Record,
 };
 
-use crate::{
-    printer::{Ble, BleStack},
-    relay::Relay,
-    storage::Storage,
-};
+use crate::{relay::Relay, storage::Storage};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+// Reconcile occasionally even if a notification is lost. During normal idle
+// operation the SSE stream carries only small heartbeats, not repeated claims.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+const STREAM_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    // Leave headroom for TLS and BLE without running at the maximum 240 MHz.
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_160MHz));
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 132 * 1024);
 
@@ -81,21 +83,22 @@ async fn main(spawner: Spawner) {
     entropy.read(&mut address);
     address[5] |= 0xc0; // BLE static random address for the lifetime of this boot.
 
-    let ble: Ble = ExternalController::new(
-        BleConnector::new(peripherals.BT, Default::default()).expect("start BLE radio"),
-    );
-    static BLE_RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 2>> = StaticCell::new();
-    let resources = BLE_RESOURCES.init_with(HostResources::new);
-    let bluetooth = trouble_host::new(ble, resources).set_random_address(Address::random(address));
-    let Host {
-        central,
-        mut runner,
-        ..
-    } = bluetooth.build();
+    let mut bt = peripherals.BT;
     let config = match selected {
         provision::Selected::Run(config) => config,
         provision::Selected::Scan => {
-            printer::scan(central, runner).await;
+            {
+                let ble: printer::Ble<'_> = ExternalController::new(
+                    BleConnector::new(bt.reborrow(), Default::default()).expect("start BLE radio"),
+                );
+                let mut resources = HostResources::<DefaultPacketPool, 1, 2>::new();
+                let bluetooth = trouble_host::new(ble, &mut resources)
+                    .set_random_address(Address::random(address));
+                let Host {
+                    central, runner, ..
+                } = bluetooth.build();
+                printer::scan(central, runner).await;
+            }
             core::future::pending::<()>().await;
             return;
         }
@@ -112,6 +115,10 @@ async fn main(spawner: Spawner) {
         ControllerConfig::default().with_initial_config(station),
     )
     .expect("configure Wi-Fi");
+    // Stay associated, but let the modem sleep between DTIM beacons.
+    controller
+        .set_power_saving(PowerSaveMode::Minimum)
+        .expect("enable Wi-Fi modem power saving");
     controller
         .set_max_tx_power(80)
         .expect("set Wi-Fi transmit power");
@@ -125,7 +132,7 @@ async fn main(spawner: Spawner) {
         seed,
     );
     spawner.spawn(network(net).expect("network task"));
-    spawner.spawn(wifi(controller).expect("Wi-Fi task"));
+    spawner.spawn(radio_power::wifi(controller).expect("Wi-Fi task"));
 
     println!("NET: waiting for DHCP and SNTP");
     let epoch = loop {
@@ -149,15 +156,45 @@ async fn main(spawner: Spawner) {
     let relay = Relay::new(stack, tls.reference(), &config.host, &config.token);
 
     println!("READY: verified HTTPS required for {}", config.host);
-    match select(
-        runner.run(),
-        receive(&relay, &mut storage, &bluetooth, central, peer, raster),
-    )
-    .await
+    #[cfg(feature = "ble-lifecycle-test")]
     {
-        Either::First(error) => panic!("BLE host stopped: {error:?}"),
-        Either::Second(never) => match never {},
+        for cycle in 1..=8 {
+            let mut packets: heapless::Vec<_, 32> = heapless::Vec::new();
+            while let Some(packet) = DefaultPacketPool::allocate() {
+                if packets.push(packet).is_err() {
+                    break;
+                }
+            }
+            println!(
+                "BLE TEST: free packets {} / {}",
+                packets.len(),
+                DefaultPacketPool::capacity()
+            );
+            drop(packets);
+            let ready = core::cell::Cell::new(false);
+            let outcome = printer::print_on_demand(
+                &mut bt,
+                address,
+                peer,
+                &[],
+                Instant::now() + Duration::from_secs(60),
+                async || {
+                    ready.set(true);
+                    false
+                },
+            )
+            .await;
+            println!(
+                "BLE TEST: cycle {cycle} ready={} outcome={outcome:?}",
+                ready.get()
+            );
+            Timer::after_secs(5).await;
+        }
+        println!("BLE TEST: complete; printing disabled, reset with production firmware");
+        core::future::pending::<()>().await;
     }
+    #[cfg(not(feature = "ble-lifecycle-test"))]
+    receive(&relay, &mut storage, &mut bt, address, peer, raster).await;
 }
 
 #[embassy_executor::task]
@@ -165,26 +202,11 @@ async fn network(mut runner: Runner<'static, Interface<'static>>) {
     runner.run().await;
 }
 
-#[embassy_executor::task]
-async fn wifi(mut controller: WifiController<'static>) {
-    loop {
-        match controller.connect_async().await {
-            Ok(_) => {
-                println!("NET: Wi-Fi connected");
-                let _ = controller.wait_for_disconnect_async().await;
-                println!("NET: Wi-Fi disconnected");
-            }
-            Err(err) => println!("NET: Wi-Fi connect error {err:?}"),
-        }
-        Timer::after_secs(5).await;
-    }
-}
-
-async fn receive<'stack>(
+async fn receive(
     relay: &Relay<'_>,
     storage: &mut Storage,
-    bluetooth: &'stack BleStack<'stack>,
-    mut central: Central<'stack, Ble, DefaultPacketPool>,
+    bt: &mut esp_hal::peripherals::BT<'static>,
+    address: [u8; 6],
     peer: Address,
     raster: &mut [u8],
 ) -> core::convert::Infallible {
@@ -262,13 +284,8 @@ async fn receive<'stack>(
                         continue;
                     }
                 }
-                let print = printer::print(
-                    bluetooth,
-                    &mut central,
-                    peer,
-                    pixels,
-                    job.deadline,
-                    async || {
+                let print =
+                    printer::print_on_demand(bt, address, peer, pixels, job.deadline, async || {
                         if Instant::now() >= job.deadline {
                             return false;
                         }
@@ -279,9 +296,8 @@ async fn receive<'stack>(
                         }
                         outcome.is_some_and(ReportOutcome::permits_transfer)
                             && Instant::now() < job.deadline
-                    },
-                )
-                .await;
+                    })
+                    .await;
 
                 let state = storage.record().expect("delivery journal record").state;
                 let terminal = match print {
@@ -307,6 +323,15 @@ async fn receive<'stack>(
                 {
                     reconcile(relay, storage, record).await;
                 }
+                match with_timeout(RECONCILE_INTERVAL, relay.wait_for_work()).await {
+                    Ok(Ok(())) | Err(_) => {}
+                    Ok(Err(error)) => {
+                        println!("EVENTS: {error:?}; retrying with a claim");
+                        // Also supports an older relay without the SSE endpoint.
+                        Timer::after(STREAM_RETRY_DELAY).await;
+                    }
+                }
+                continue;
             }
             Err(error) => match error {
                 relay::Error::Status(status) => println!("CLAIM: HTTP {status}"),

@@ -7,9 +7,9 @@ use heapless::Vec;
 use trouble_host::prelude::*;
 use warmpost_receiver::pd01::{Feedback, PrintStream};
 
-pub type Ble = ExternalController<BleConnector<'static>, 4>;
-pub type BleStack<'a> = trouble_host::Stack<'a, Ble, DefaultPacketPool>;
-type Client<'a> = GattClient<'a, Ble, DefaultPacketPool, 20>;
+pub type Ble<'d> = ExternalController<BleConnector<'d>, 4>;
+pub type BleStack<'a> = trouble_host::Stack<'a, Ble<'a>, DefaultPacketPool>;
+type Client<'a> = GattClient<'a, Ble<'a>, DefaultPacketPool, 20>;
 
 #[derive(Debug)]
 pub enum Error {
@@ -19,8 +19,8 @@ pub enum Error {
 }
 
 pub async fn scan(
-    central: Central<'_, Ble, DefaultPacketPool>,
-    mut runner: Runner<'_, Ble, DefaultPacketPool>,
+    central: Central<'_, Ble<'_>, DefaultPacketPool>,
+    mut runner: Runner<'_, Ble<'_>, DefaultPacketPool>,
 ) {
     let mut scanner = Scanner::new(central);
     let found = Advertisements(RefCell::new(Vec::new()));
@@ -90,9 +90,120 @@ impl EventHandler for Advertisements {
     }
 }
 
+/// Keep the BLE controller powered only for a bounded print attempt.
+/// Dropping the stack drops BleConnector, which deinitialises the controller.
+pub async fn print_on_demand(
+    bt: &mut esp_hal::peripherals::BT<'static>,
+    address: [u8; 6],
+    peer: Address,
+    raster: &[u8],
+    expires: Instant,
+    begin: impl AsyncFnOnce() -> bool,
+) -> Result<(), Error> {
+    if Instant::now() >= expires {
+        return Err(Error::Deferred);
+    }
+    let Ok(power) = crate::radio_power::ActiveBluetooth::acquire().await else {
+        println!("RADIO: unable to prepare Wi-Fi power mode; deferring print");
+        return Err(Error::Deferred);
+    };
+    let result = print_with_radio(bt, address, peer, raster, expires, begin).await;
+    power.release().await;
+    result
+}
+
+async fn print_with_radio(
+    bt: &mut esp_hal::peripherals::BT<'static>,
+    address: [u8; 6],
+    peer: Address,
+    raster: &[u8],
+    expires: Instant,
+    begin: impl AsyncFnOnce() -> bool,
+) -> Result<(), Error> {
+    let mut begin = Some(begin);
+    for attempt in 0..2 {
+        if Instant::now() >= expires {
+            return Err(Error::Deferred);
+        }
+        let result = print_once(bt, address, peer, raster, expires, async || {
+            match begin.take() {
+                Some(authorise) => authorise().await,
+                None => false,
+            }
+        })
+        .await;
+        // Reconnecting is safe only before the authorisation callback has run.
+        // A transfer or ambiguous authorisation must never become a retry.
+        if attempt == 0
+            && begin.is_some()
+            && matches!(result, Err(Error::Prepare(_)))
+            && Instant::now() + Duration::from_millis(500) < expires
+        {
+            println!("BLE: retrying preparation before authorisation: {result:?}");
+            Timer::after_millis(500).await;
+            continue;
+        }
+        return result;
+    }
+    unreachable!()
+}
+
+async fn print_once(
+    bt: &mut esp_hal::peripherals::BT<'static>,
+    address: [u8; 6],
+    peer: Address,
+    raster: &[u8],
+    expires: Instant,
+    begin: impl AsyncFnOnce() -> bool,
+) -> Result<(), Error> {
+    // esp-radio retains received HCI data globally across controller instances.
+    // Events from the previous controller must not reach the next host.
+    let mut discarded = [0u8; 256];
+    for _ in 0..64 {
+        if esp_radio::ble::read_hci(&mut discarded) == 0 {
+            break;
+        }
+    }
+    if esp_radio::ble::have_hci_read_data() {
+        return Err(Error::Prepare("stale HCI queue did not drain"));
+    }
+    let started = Instant::now();
+    let result = {
+        let connector = BleConnector::new(bt.reborrow(), Default::default())
+            .map_err(|_| Error::Prepare("BLE initialisation"))?;
+        let ble: Ble<'_> = ExternalController::new(connector);
+        let mut resources = HostResources::<DefaultPacketPool, 1, 2>::new();
+        let stack =
+            trouble_host::new(ble, &mut resources).set_random_address(Address::random(address));
+        let Host {
+            mut central,
+            mut runner,
+            ..
+        } = stack.build();
+        println!(
+            "BLE: active for print; init {} ms",
+            (Instant::now() - started).as_millis()
+        );
+        match select(
+            runner.run(),
+            print(&stack, &mut central, peer, raster, expires, begin),
+        )
+        .await
+        {
+            Either::First(_) => Err(Error::Transfer("BLE host stopped")),
+            Either::Second(result) => result,
+        }
+    };
+    println!(
+        "BLE: off; cycle {} ms",
+        (Instant::now() - started).as_millis()
+    );
+    result
+}
+
 pub async fn print<'stack>(
     stack: &'stack BleStack<'stack>,
-    central: &mut Central<'stack, Ble, DefaultPacketPool>,
+    central: &mut Central<'stack, Ble<'stack>, DefaultPacketPool>,
     peer: Address,
     raster: &[u8],
     expires: Instant,
@@ -113,7 +224,14 @@ pub async fn print<'stack>(
         .map_err(|_| prep_error(expires, "connect timeout"))?
         .map_err(|_| prep_error(expires, "connect"))?;
 
+    println!(
+        "BLE: connected after {} ms",
+        (Instant::now() - (overall - Duration::from_secs(90))).as_millis()
+    );
     let result = async {
+        // The PD01 may accept the link before its ATT server is ready. Give
+        // its connection setup a short settling period before MTU exchange.
+        Timer::after_millis(500).await;
         let client = with_deadline(prep_deadline, Client::new(stack, &conn))
             .await
             .map_err(|_| prep_error(expires, "ATT MTU timeout"))?
@@ -200,6 +318,21 @@ pub async fn print<'stack>(
     }
     .await;
     conn.disconnect();
+    // Keep the host runner alive until it consumes the disconnect event before
+    // the enclosing attempt drops the controller. Cleanup cannot change a
+    // completed transfer into a retry.
+    let disconnected = with_timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(conn.next().await, ConnectionEvent::Disconnected { .. }) {
+                break;
+            }
+        }
+    })
+    .await;
+    match disconnected {
+        Ok(()) => println!("BLE: disconnect confirmed"),
+        Err(_) => println!("BLE: disconnect timed out; forcing controller teardown"),
+    }
     result
 }
 

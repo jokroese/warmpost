@@ -85,6 +85,99 @@ impl<'a> Relay<'a> {
         }
     }
 
+    /// Keep a single verified TLS connection open while idle. Returning only
+    /// wakes the claim loop; an event is never permission to print.
+    pub async fn wait_for_work(&self) -> Result<(), Error> {
+        let mut rx = [0; 2048];
+        let mut tx = [0; 1024];
+        let mut raw = [0; 4096];
+        let mut socket = TcpSocket::new(self.stack, &mut rx, &mut tx);
+        with_timeout(REQUEST_TIMEOUT, async {
+            let ip = *self
+                .stack
+                .dns_query(self.host, DnsQueryType::A)
+                .await
+                .map_err(|_| Error::Dns)?
+                .first()
+                .ok_or(Error::Dns)?;
+            socket
+                .connect(IpEndpoint::new(ip, 443))
+                .await
+                .map_err(|_| Error::Connect)
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let server_name =
+            CStr::from_bytes_with_nul(self.host_name.as_bytes()).map_err(|_| Error::Request)?;
+        let mut session = Session::new(
+            self.tls,
+            socket,
+            &SessionConfig::Client(ClientSessionConfig {
+                ca_chain: Some(self.ca.clone()),
+                server_name: Some(server_name),
+                auth_mode: AuthMode::Required,
+                ..ClientSessionConfig::new()
+            }),
+        )
+        .map_err(Error::Tls)?;
+        let (start, used, chunked) = with_timeout(REQUEST_TIMEOUT, async {
+            let mut header = String::<768>::new();
+            write!(header,
+                "GET /api/device/events HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-Warmpost-Protocol: 2\r\nAccept: text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n",
+                self.host, self.token).map_err(|_| Error::Request)?;
+            // As with claims, TLS verifies the peer before sending the token.
+            session.write_all(header.as_bytes()).await.map_err(Error::Tls)?;
+            session.flush().await.map_err(Error::Tls)?;
+            let mut used = 0;
+            loop {
+                let n = session.read(&mut raw[used..]).await.map_err(Error::Tls)?;
+                if n == 0 { return Err(Error::Headers); }
+                used += n;
+                let mut fields = [httparse::EMPTY_HEADER; 32];
+                let mut response = httparse::Response::new(&mut fields);
+                match response.parse(&raw[..used]).map_err(|_| Error::Headers)? {
+                    httparse::Status::Complete(start) => {
+                        let status = response.code.ok_or(Error::Headers)?;
+                        if status != 200 { return Err(Error::Status(status)); }
+                        let content_type = field(response.headers, "Content-Type")?;
+                        if !content_type.split(|b| *b == b';').next()
+                            .is_some_and(|media| media.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+                            || response.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Content-Length"))
+                        { return Err(Error::Headers); }
+                        if response.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Content-Encoding"))
+                            && !field(response.headers, "Content-Encoding")?.eq_ignore_ascii_case(b"identity")
+                        { return Err(Error::Headers); }
+                        let chunked = transfer_encoded(response.headers);
+                        if chunked && !field(response.headers, "Transfer-Encoding")?.eq_ignore_ascii_case(b"chunked")
+                        { return Err(Error::Headers); }
+                        return Ok((start, used, chunked));
+                    }
+                    httparse::Status::Partial if used < raw.len() => {}
+                    httparse::Status::Partial => return Err(Error::Headers),
+                }
+            }
+        }).await.map_err(|_| Error::Timeout)??;
+        let mut decoder = warmpost_receiver::events::Decoder::new(chunked);
+        let mut incoming = &raw[start..used];
+        loop {
+            for byte in incoming {
+                if decoder.push(*byte).map_err(|_| Error::Headers)? {
+                    return Ok(());
+                }
+            }
+            // The server sends a heartbeat every 20 seconds. A silent or closed
+            // stream is abandoned so an outage cannot strand queued work.
+            let n = with_timeout(Duration::from_secs(45), session.read(&mut raw))
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(Error::Tls)?;
+            if n == 0 {
+                return Err(Error::Connect);
+            }
+            incoming = &raw[..n];
+        }
+    }
+
     pub async fn claim(&self, buffer: &mut [u8]) -> Result<Option<Claim>, Error> {
         match self
             .request(
