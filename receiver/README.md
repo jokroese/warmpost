@@ -1,6 +1,6 @@
 # ESP32-S3 receiver experiment
 
-This receiver polls one provisioned Warmpost relay and transmits accepted
+This receiver waits for work from one provisioned Warmpost relay and transmits accepted
 384-dot raster v1 deliveries to one configured PD01 over BLE. Use one receiver
 per printer. The firmware uses `no_std` Rust, esp-hal, esp-radio, Embassy,
 Trouble and the portable Mbed TLS library. The ESP-IDF application descriptor and bootloader use Espressif's
@@ -130,7 +130,7 @@ Wait for any active print job to finish if the receiver is still reachable. Rota
 
 ## Power use and idle notifications
 
-The CPU runs at 160 MHz and Wi-Fi uses minimum modem power saving, allowing
+The CPU runs at 160 MHz. While idle, Wi-Fi uses minimum modem power saving, allowing
 it to sleep between DTIM beacons while remaining associated with the access
 point. After an empty claim, the receiver opens an authenticated HTTPS SSE
 connection to `/api/device/events`. The server checks for eligible work when
@@ -154,6 +154,21 @@ to subscribe again. This also permits firmware to be upgraded before the
 server exposes the SSE endpoint. The server rechecks device credentials while
 streaming and closes the stream when the credential is revoked.
 
+Bluetooth is initialised only for discovery or a print attempt and deinitialised
+afterwards. The ESP32-S3 driver currently disables Bluetooth modem sleep, so
+keeping its controller alive would consume power even with no BLE connection.
+The Wi-Fi task acknowledges switching modem sleep off before Bluetooth starts,
+and restores minimum modem power saving after Bluetooth shuts down. This avoids
+using modem sleep during Wi-Fi/BLE coexistence while retaining idle savings.
+Wi-Fi remains connected to receive notifications while Bluetooth is off. A print
+attempt logs `BLE: active for print` and then `BLE: off` after controller
+teardown. Verify two consecutive deliveries without rebooting to exercise
+controller reinitialisation. Stale controller events are drained before the next
+host starts. A preparation failure may reconnect once, only before the final
+authorisation callback has been invoked and while the delivery is unexpired.
+The PD01 gets 500 ms after connection establishment before MTU negotiation.
+Authorisation and transfer failures are never retried by this recovery path.
+
 The receiver does not enter whole-chip light or deep sleep. Wi-Fi transmit
 power remains unchanged to preserve connectivity. Actual power savings depend
 on the access point and Wi-Fi/BLE coexistence, and need measurement on hardware.
@@ -162,6 +177,17 @@ firmware using the same supply and placement. Also verify delivery after an
 idle period, multi-post printing, reconnection after restarting the access
 point, and queued work becoming eligible when allowed hours begin. Do not erase
 provisioning or the delivery journal for this upgrade.
+
+### Repeated Bluetooth lifecycle check
+
+Build with `--features ble-lifecycle-test` instead of `--features device` to
+exercise eight Bluetooth start/connect/discover/disconnect/stop cycles with
+Wi-Fi connected. The configured printer must be on. This diagnostic never
+claims a delivery or authorises a print; each cycle should log `ready=true`
+and `outcome=Err(Deferred)`. Each cycle must also log `BLE: disconnect confirmed`
+and `BLE: off`; a disconnect timeout fails the check. It then waits indefinitely.
+Flash the normal `device` build afterwards to restore printing. Preserve the
+provisioning and delivery journal when flashing either build.
 
 ## Delivery behaviour
 
