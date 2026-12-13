@@ -20,23 +20,27 @@ CREATE TABLE printers (
     total_limit INTEGER
 );
 CREATE INDEX printers_by_owner ON printers(owner_id) WHERE deleted IS NULL;
+CREATE TABLE receiving (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+    printer_id TEXT NOT NULL UNIQUE REFERENCES printers(id)
+);
 CREATE TABLE invitations (
     id TEXT PRIMARY KEY,
-    printer_id TEXT NOT NULL REFERENCES printers(id),
+    recipient_id TEXT NOT NULL REFERENCES accounts(id),
     token_digest BLOB NOT NULL UNIQUE CHECK (length(token_digest)=32),
     created INTEGER NOT NULL,
     expires INTEGER NOT NULL,
     cancelled INTEGER,
     accepted_by TEXT REFERENCES accounts(id)
 );
-CREATE INDEX invitations_by_printer ON invitations(printer_id, created);
+CREATE INDEX invitations_by_recipient ON invitations(recipient_id, created);
 CREATE TABLE grants (
-    printer_id TEXT NOT NULL REFERENCES printers(id),
+    recipient_id TEXT NOT NULL REFERENCES accounts(id),
     account_id TEXT NOT NULL REFERENCES accounts(id),
     allowed INTEGER NOT NULL DEFAULT 1 CHECK (allowed IN (0, 1)),
-    PRIMARY KEY (printer_id, account_id)
+    PRIMARY KEY (recipient_id, account_id)
 );
-CREATE INDEX grants_by_sender ON grants(account_id, printer_id) WHERE allowed=1;
+CREATE INDEX grants_by_sender ON grants(account_id, recipient_id) WHERE allowed=1;
 CREATE TABLE previews (
     id TEXT PRIMARY KEY,
     author_id TEXT NOT NULL REFERENCES accounts(id),
@@ -94,8 +98,9 @@ CREATE INDEX printer_usage ON deliveries(printer_id, attempted_at)
 CREATE VIEW jobs AS
     SELECT d.id, d.post_id, d.printer_id, d.created, d.expires, d.state, d.claimed,
            d.resolved, d.rowid AS sequence, p.name AS printer_name, p.owner_id,
-           a.id AS author_id, a.name AS author_name
+           a.id AS author_id, a.name AS author_name, recipient.name AS recipient_name
     FROM deliveries d
     JOIN printers p ON p.id=d.printer_id
     JOIN posts ON posts.id=d.post_id
-    JOIN accounts a ON a.id=posts.author_id;
+    JOIN accounts a ON a.id=posts.author_id
+    JOIN accounts recipient ON recipient.id=p.owner_id;

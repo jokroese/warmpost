@@ -136,6 +136,8 @@ struct Submit {
     #[serde(default)]
     printer_ids: Vec<String>,
     #[serde(default)]
+    recipient_ids: Vec<String>,
+    #[serde(default)]
     all: bool,
     idempotency_key: String,
 }
@@ -202,6 +204,7 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/auth/email", get(legacy_sign_in))
         .route("/api/auth/account", get(legacy_sign_in))
         .route("/api/connections", get(connections))
+        .route("/api/receiving", get(receiving).put(set_receiving))
         .route("/api/invitations/{token}", get(inspect_invitation))
         .route("/api/invitations/{token}/accept", post(accept_invitation))
         .route("/api/previews", post(create_preview))
@@ -218,19 +221,10 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
             "/api/printers/{id}/settings",
             get(printer_settings).put(update_printer_settings),
         )
-        .route(
-            "/api/printers/{id}/invitations",
-            get(invitations).post(create_invitation),
-        )
-        .route(
-            "/api/printers/{id}/invitations/{invitation}",
-            axum::routing::delete(cancel_invitation),
-        )
-        .route("/api/printers/{id}/connections", get(grants))
-        .route(
-            "/api/printers/{id}/connections/{account}",
-            axum::routing::patch(update_grant),
-        )
+        .route("/api/invitations", get(invitations).post(create_invitation))
+        .route("/api/invitations/{token}/cancel", post(cancel_invitation))
+        .route("/api/senders", get(grants))
+        .route("/api/senders/{account}", axum::routing::patch(update_grant))
         .route("/api/printers/{id}/rotate", post(rotate_printer))
         .route("/api/device/claim", post(claim))
         .route("/api/device/jobs/{id}/report", post(report))
@@ -446,14 +440,15 @@ async fn submit(State(app): State<Arc<App>>, request: Request) -> Result<Json<st
     let body: Submit = read_json(request, SMALL_BODY).await?;
     let id = canonical_id(&body.preview_id, "Preview not found. Make a new preview.")?;
     canonical_id(&body.idempotency_key, "The submission key is invalid.")?;
-    for id in &body.printer_ids {
-        canonical_id(id, "Printer not found.")?;
+    for id in body.printer_ids.iter().chain(body.recipient_ids.iter()) {
+        canonical_id(id, "Recipient or printer not found.")?;
     }
     Ok(Json(
         blocking(move || {
             app.store.submit(
                 &session.account_id,
                 &id,
+                &body.recipient_ids,
                 &body.printer_ids,
                 body.all,
                 &body.idempotency_key,
@@ -676,7 +671,7 @@ fn check_device_protocol(headers: &HeaderMap) -> Result<()> {
 async fn connections(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<store::Printer>>> {
+) -> Result<Json<Vec<store::Recipient>>> {
     let session = authenticate(&app, &headers, false).await?;
     Ok(Json(
         blocking(move || app.store.connections(&session.account_id)).await?,
@@ -699,7 +694,7 @@ async fn accept_invitation(
     State(app): State<Arc<App>>,
     Path(token): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<store::Printer>> {
+) -> Result<Json<store::Recipient>> {
     let session = authenticate(&app, &headers, true).await?;
     validate_invitation_token(&token)?;
     Ok(Json(
@@ -751,41 +746,70 @@ async fn update_printer_settings(
     ))
 }
 
+async fn receiving(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<store::Receiving>> {
+    let session = authenticate(&app, &headers, false).await?;
+    Ok(Json(
+        blocking(move || app.store.receiving(&session.account_id)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceivingUpdate {
+    printer_id: Option<String>,
+}
+
+async fn set_receiving(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<store::Receiving>> {
+    let session = authenticate(&app, request.headers(), true).await?;
+    let update: ReceivingUpdate = read_json(request, SMALL_BODY).await?;
+    if let Some(id) = &update.printer_id {
+        canonical_id(id, "Printer not found.")?;
+    }
+    Ok(Json(
+        blocking(move || {
+            app.store
+                .set_receiving(&session.account_id, update.printer_id.as_deref())
+        })
+        .await?,
+    ))
+}
+
 async fn invitations(
     State(app): State<Arc<App>>,
-    Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<store::Invitation>>> {
     let session = authenticate(&app, &headers, false).await?;
-    let id = canonical_id(&id, "Printer not found.")?;
     Ok(Json(
-        blocking(move || app.store.invitations(&session.account_id, &id, now())).await?,
+        blocking(move || app.store.invitations(&session.account_id, now())).await?,
     ))
 }
 
 async fn create_invitation(
     State(app): State<Arc<App>>,
-    Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<store::CreatedInvitation>> {
     let session = authenticate(&app, &headers, true).await?;
-    let id = canonical_id(&id, "Printer not found.")?;
     Ok(Json(
-        blocking(move || app.store.create_invitation(&session.account_id, &id, now())).await?,
+        blocking(move || app.store.create_invitation(&session.account_id, now())).await?,
     ))
 }
 
 async fn cancel_invitation(
     State(app): State<Arc<App>>,
-    Path((id, invitation)): Path<(String, String)>,
+    Path(invitation): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode> {
     let session = authenticate(&app, &headers, true).await?;
-    let id = canonical_id(&id, "Printer not found.")?;
     let invitation = canonical_id(&invitation, "Invitation not found.")?;
     blocking(move || {
         app.store
-            .cancel_invitation(&session.account_id, &id, &invitation, now())
+            .cancel_invitation(&session.account_id, &invitation, now())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -793,29 +817,26 @@ async fn cancel_invitation(
 
 async fn grants(
     State(app): State<Arc<App>>,
-    Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<store::Grant>>> {
     let session = authenticate(&app, &headers, false).await?;
-    let id = canonical_id(&id, "Printer not found.")?;
     Ok(Json(
-        blocking(move || app.store.grants(&session.account_id, &id)).await?,
+        blocking(move || app.store.grants(&session.account_id)).await?,
     ))
 }
 
 async fn update_grant(
     State(app): State<Arc<App>>,
-    Path((id, sender)): Path<(String, String)>,
+    Path(sender): Path<String>,
     request: Request,
 ) -> Result<Json<store::Grant>> {
     let session = authenticate(&app, request.headers(), true).await?;
-    let id = canonical_id(&id, "Printer not found.")?;
     let sender = canonical_id(&sender, "Connection not found.")?;
     let update: UpdateGrant = read_json(request, SMALL_BODY).await?;
     Ok(Json(
         blocking(move || {
             app.store
-                .update_grant(&session.account_id, &id, &sender, update.allowed, now())
+                .update_grant(&session.account_id, &sender, update.allowed, now())
         })
         .await?,
     ))

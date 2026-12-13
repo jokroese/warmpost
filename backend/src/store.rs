@@ -15,12 +15,14 @@ mod social;
 pub use delivery::{ReportOutcome, ReportState};
 pub use policy::PrinterPolicy;
 pub use posts::{Job, Submission};
-pub use social::{CreatedInvitation, Grant, Invitation, InvitationView, Printer};
+pub use social::{
+    CreatedInvitation, Grant, Invitation, InvitationView, Printer, Receiving, Recipient,
+};
 
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone)]
 pub struct Store {
@@ -46,6 +48,10 @@ impl Store {
                 |row| row.get::<_, bool>(0),
             )? => {
                 tx.execute_batch(include_str!("store/schema.sql"))?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            3 => {
+                tx.execute_batch(include_str!("store/migrate_v4.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => (),

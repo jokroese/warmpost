@@ -390,7 +390,7 @@ async fn provider_sessions_are_current_verified_and_bound_to_csrf() {
 async fn invitation_grants_only_send_access_and_preview_stays_private() {
     let dir = TestDir::new();
     let app = dir.router().await;
-    let (_, bob_cookie, bob_csrf) = dir.account("bob");
+    let (bob_id, bob_cookie, bob_csrf) = dir.account("bob");
     let (_, alice_cookie, alice_csrf) = dir.account("alice");
     let bob = [
         ("cookie", bob_cookie.as_str()),
@@ -416,8 +416,7 @@ async fn invitation_grants_only_send_access_and_preview_stays_private() {
     let printer_id = printer["id"].as_str().unwrap();
     let path = format!("/api/printers/{printer_id}");
     let invitation =
-        response_json(request(&app, "POST", &format!("{path}/invitations"), None, &bob).await)
-            .await;
+        response_json(request(&app, "POST", "/api/invitations", None, &bob).await).await;
     let invite_path = format!("/api/invitations/{}", invitation["token"].as_str().unwrap());
     assert_eq!(
         request(&app, "GET", &invite_path, None, &[]).await.status(),
@@ -473,7 +472,7 @@ async fn invitation_grants_only_send_access_and_preview_stays_private() {
         .status(),
         StatusCode::NOT_FOUND
     );
-    let send = json!({"preview_id":preview_id,"printer_ids":[printer_id],"all":false,"idempotency_key":Uuid::new_v4().to_string()});
+    let send = json!({"preview_id":preview_id,"recipient_ids":[bob_id],"all":false,"idempotency_key":Uuid::new_v4().to_string()});
     let response = request(&app, "POST", "/api/jobs", Some(send.clone()), &alice).await;
     assert_eq!(response.status(), StatusCode::OK);
     let sent = response_json(response).await;
@@ -581,6 +580,7 @@ async fn only_first_print_authorisation_permits_output_and_missing_status_is_sco
         .submit(
             &owner,
             &preview,
+            &[],
             &[printer["id"].as_str().unwrap().to_owned()],
             false,
             "one-shot-fixture",
@@ -835,4 +835,90 @@ async fn legacy_account_routes_redirect_to_the_app_and_keep_valid_invitation_tok
             assert!(!response.headers().contains_key(header::SET_COOKIE));
         }
     }
+}
+
+#[tokio::test]
+async fn receiving_and_sender_controls_are_account_scoped_and_require_csrf() {
+    let dir = TestDir::new();
+    let app = dir.router().await;
+    let (owner_id, owner_cookie, owner_csrf) = dir.account("owner");
+    let (sender_id, sender_cookie, sender_csrf) = dir.account("sender");
+    let owner = [
+        ("cookie", owner_cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", owner_csrf.as_str()),
+    ];
+    let sender = [
+        ("cookie", sender_cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", sender_csrf.as_str()),
+    ];
+    let store = dir.store();
+    let printer = store
+        .create_printer(
+            &owner_id,
+            "Private device name",
+            &Sha256::digest("test-device").into(),
+        )
+        .unwrap();
+    let choice = json!({"printer_id":printer.id});
+    assert_eq!(
+        request(
+            &app,
+            "PUT",
+            "/api/receiving",
+            Some(choice.clone()),
+            &[("cookie", owner_cookie.as_str())]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&app, "PUT", "/api/receiving", Some(choice.clone()), &sender)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "PUT", "/api/receiving", Some(choice), &owner)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let invite = response_json(request(&app, "POST", "/api/invitations", None, &owner).await).await;
+    let cancel_path = format!(
+        "/api/invitations/{}/cancel",
+        invite["invitation"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&app, "POST", &cancel_path, None, &sender)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let accept_path = format!(
+        "/api/invitations/{}/accept",
+        invite["token"].as_str().unwrap()
+    );
+    let person = response_json(request(&app, "POST", &accept_path, None, &sender).await).await;
+    assert_eq!(person["id"], owner_id);
+    assert_eq!(person["name"], "owner");
+    assert!(person.get("printer_id").is_none());
+    assert!(person.get("printer_name").is_none());
+    let blocked = json!({"allowed":false});
+    let block_path = format!("/api/senders/{sender_id}");
+    assert_eq!(
+        request(&app, "PATCH", &block_path, Some(blocked.clone()), &sender)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&app, "PATCH", &block_path, Some(blocked), &owner)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(store.connections(&sender_id).unwrap().is_empty());
 }

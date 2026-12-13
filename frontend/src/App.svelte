@@ -1,12 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import PrinterSharing from "./PrinterSharing.svelte";
+  import PrinterSettings from "./PrinterSettings.svelte";
+  import AccountSharing from "./AccountSharing.svelte";
   import AccountEntry, { authClient, pendingCodeKey } from "./AccountEntry.svelte";
 
   type Screen = "connecting" | "unavailable" | "signed-out" | "needs-name" | "signed-in";
   type Session = { csrf_token: string; account_id: string; account_name: string };
-  type InvitationPreview = { printer_name: string; owner_name: string; expires: number };
-  type Submission = { preview_id: string; printer_ids: string[]; all: boolean; idempotency_key: string };
+  type InvitationPreview = { owner_name: string; expires: number };
+  type Recipient = { id: string; name: string; available: boolean };
+  type Submission = { recipient_ids: string[]; preview_id: string; printer_ids: string[]; all: boolean; idempotency_key: string };
   type Printer = {
     id: string;
     name: string;
@@ -18,6 +20,7 @@
     id: string;
     printer_id: string;
     printer_name: string;
+    recipient_name: string;
     author_name: string;
     created: number;
     state: string;
@@ -87,7 +90,9 @@
   let printersLoaded = false;
   let printersRefreshing = false;
   let printersRequest = 0;
-  let connections: Printer[] = [];
+  let connections: Recipient[] = [];
+  let receivingPrinterId = "";
+  let selectedRecipientIds: string[] = [];
   let connectionsError = "";
   let connectionsRequest = 0;
   let selectedPrinterIds: string[] = [];
@@ -103,9 +108,11 @@
   let tokenStatus = "";
 
   $: enabledPrinters = printers.filter((printer) => printer.enabled);
-  $: destinations = [...connections, ...enabledPrinters.filter(printer => !connections.some(connection => connection.id === printer.id))];
+  $: destinations = enabledPrinters;
+  $: availableConnections = connections.filter(person => person.available);
+  $: missingRecipientIds = selectedRecipientIds.filter(id => !availableConnections.some(person => person.id === id));
   $: missingSelectedIds = selectedPrinterIds.filter(id => !destinations.some(printer => printer.id === id));
-  $: hasAudience = allConnections ? connections.length > 0 : selectedPrinterIds.length > 0 && missingSelectedIds.length === 0;
+  $: hasAudience = allConnections ? availableConnections.length > 0 : (selectedPrinterIds.length > 0 || selectedRecipientIds.length > 0) && missingSelectedIds.length === 0 && missingRecipientIds.length === 0;
 
   function errorMessage(failure: unknown) {
     return failure instanceof Error ? failure.message : "Something went wrong. Please try again.";
@@ -157,10 +164,12 @@
     const request = ++printersRequest;
     printersRefreshing = true;
     try {
-      const response = await api("/printers");
+      const [response, receivingResponse] = await Promise.all([api("/printers"), api("/receiving")]);
+      const receiving: { printer_id: string | null } = await receivingResponse.json();
       const latest: Printer[] = await response.json();
       if (request === printersRequest) {
         printers = latest;
+        receivingPrinterId = receiving.printer_id ?? "";
         printersError = "";
         printersLoaded = true;
 
@@ -208,6 +217,8 @@
     accountName = "";
     connectionsRequest++;
     connections = [];
+    selectedRecipientIds = [];
+    receivingPrinterId = "";
     connectionsError = "";
     selectedPrinterIds = [];
     allConnections = false;
@@ -274,7 +285,7 @@
     const session = csrfToken;
     try {
       const response = await api("/connections");
-      const latest: Printer[] = await response.json();
+      const latest: Recipient[] = await response.json();
       if (session !== csrfToken || request !== connectionsRequest) return;
       connections = latest;
       connectionsError = "";
@@ -308,7 +319,12 @@
     return run(async () => {
       invitationBusy = true;
       try {
-        await api(`/invitations/${encodeURIComponent(inviteToken)}/accept`, { method: "POST", body: "{}" });
+        const response = await api(`/invitations/${encodeURIComponent(inviteToken)}/accept`, { method: "POST", body: "{}" });
+        const person: Recipient = await response.json();
+        selectedRecipientIds = [person.id];
+        selectedPrinterIds = [];
+        allConnections = false;
+        changeAudience();
         inviteAccepted = true;
         const pageUrl = new URL(window.location.href);
         pageUrl.searchParams.delete("invite");
@@ -317,7 +333,7 @@
         await tick();
         composeHeading?.focus();
         await refreshConnections();
-        notice = "Connected. You can now send posts to this printer.";
+        notice = person.available ? `Connected. Write your first post to ${person.name}.` : `Connected to ${person.name}. You can send once they choose a receiving printer.`;
       } finally { invitationBusy = false; }
     });
   }
@@ -437,7 +453,7 @@
         previewId = draft.id;
       }
       if (!submissionKey) submissionKey = crypto.randomUUID();
-      const submission = pendingSubmission ?? { preview_id: previewId, printer_ids: allConnections ? [] : [...selectedPrinterIds].sort(), all: allConnections, idempotency_key: submissionKey };
+      const submission = pendingSubmission ?? { recipient_ids: allConnections ? [] : [...selectedRecipientIds].sort(), preview_id: previewId, printer_ids: allConnections ? [] : [...selectedPrinterIds].sort(), all: allConnections, idempotency_key: submissionKey };
       pendingSubmission = submission;
       try {
         await api("/jobs", { method: "POST", body: JSON.stringify(submission) });
@@ -454,6 +470,7 @@
       if (session !== csrfToken) return;
       pendingSubmission = null;
       selectedPrinterIds = [];
+      selectedRecipientIds = [];
       allConnections = false;
       text = "";
       removeImage();
@@ -533,7 +550,7 @@
   }
 
   function deletePrinter(printer: Printer) {
-    if (!window.confirm(`Delete ${printer.name}? This removes its connections and stops future delivery. This cannot be undone.`)) return;
+    if (!window.confirm(`Delete ${printer.name}? Waiting posts for this printer will be cancelled. Your connections remain. This cannot be undone.`)) return;
     return run(async () => {
       await api(`/printers/${printer.id}`, { method: "DELETE" });
       if (issuedToken?.id === printer.id) dismissToken();
@@ -605,14 +622,14 @@
 
   {#if inviteToken || inviteAccepted}
     <section class="invitation" aria-labelledby="invitation-title">
-      <h2 id="invitation-title" tabindex="-1" bind:this={invitationHeading}>Printer invitation</h2>
+      <h2 id="invitation-title" tabindex="-1" bind:this={invitationHeading}>Invitation</h2>
       {#if inviteError}
         <p role="alert">{inviteError}</p>
         {#if inviteCanRetry}<button type="button" onclick={loadInvitation}>Retry invitation</button>{/if}
       {:else if invitation}
-        <p><strong>{invitation.owner_name}</strong> invited you to send posts to <strong>{invitation.printer_name}</strong>.</p>
+        <p><strong>{invitation.owner_name}</strong> invited you to send them paper posts.</p>
         {#if inviteAccepted}<p>Invitation accepted.</p>
-        {:else if screen === "signed-in"}<button type="button" disabled={busy || invitationBusy} onclick={acceptInvitation}>Accept invitation</button>
+        {:else if screen === "signed-in"}<button type="button" disabled={busy || invitationBusy} onclick={acceptInvitation}>Connect and write a post</button>
         {:else if screen === "signed-out"}<p>Sign in to accept the invitation.</p>
         {:else if screen === "needs-name"}<p>Add your name to continue to the invitation.</p>{/if}
       {:else}<p role="status">Loading invitation…</p>{/if}
@@ -675,20 +692,27 @@
           <fieldset class="audience" disabled={busy || pendingSubmission !== null}>
             <legend>Send to</legend>
             <label class="choice"><input type="checkbox" bind:checked={allConnections} onchange={changeAudience} /> All connections</label>
-            <p>All connections sends to printers whose owners have allowed you. Your own printers are included only when selected below.</p>
+            <p>Send to everyone who has allowed you and has chosen a receiving printer. People without a receiving printer are left out.</p>
             {#if !allConnections}
+              {#each connections as person (person.id)}
+                <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={person.id} disabled={!person.available && !selectedRecipientIds.includes(person.id)} onchange={changeAudience} /> {person.name}{person.available ? "" : " — not ready to receive"}</label>
+              {/each}
+              {#each selectedRecipientIds.filter(id => !connections.some(person => person.id === id)) as id (id)}
+                <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={id} onchange={changeAudience} /> Unavailable connection (remove from selection)</label>
+              {/each}
               {#each destinations as printer (printer.id)}
-                <label class="choice"><input type="checkbox" bind:group={selectedPrinterIds} value={printer.id} onchange={changeAudience} /> {printer.name}{printers.some(owned => owned.id === printer.id) ? " (your printer)" : ""}</label>
+                <label class="choice"><input type="checkbox" bind:group={selectedPrinterIds} value={printer.id} onchange={changeAudience} /> {printer.name} (test my printer)</label>
               {/each}
               {#each missingSelectedIds as id (id)}
                 <label class="choice"><input type="checkbox" bind:group={selectedPrinterIds} value={id} onchange={changeAudience} /> Unavailable printer (remove from selection)</label>
               {/each}
             {/if}
           </fieldset>
+          {#if missingRecipientIds.length}<p role="status">A selected person is not ready to receive. Remove them from this post or wait until they have a receiving printer.</p>{/if}
           {#if connectionsError}<p role="status">Connections could not be refreshed: {connectionsError}</p>{/if}
           {#if pendingSubmission}
             <p role="alert">Submission is unconfirmed. Retry to check the same submission without creating a second post.</p>
-          {:else if printersLoaded && !destinations.length}
+          {:else if printersLoaded && !destinations.length && !connections.length}
             <p>Accept an invitation or add a printer to start sending.</p>
           {/if}
           <p>Undelivered posts expire after seven days.</p>
@@ -704,7 +728,7 @@
         <ul>
           {#each jobs as job (job.id)}
             <li>
-              <strong>{job.printer_name}</strong> · From {job.author_name} ·
+              <strong>{job.recipient_name || job.printer_name}</strong> · From {job.author_name} ·
               <time datetime={new Date(job.created * 1000).toISOString()}>
                 {dateFormat.format(job.created * 1000)}
               </time>
@@ -751,6 +775,28 @@
         {#if tokenStatus}<p role="status">{tokenStatus}</p>{/if}
       </section>
     {/if}
+
+    <section aria-labelledby="receiving-title">
+      <h2 id="receiving-title">Receive posts</h2>
+      <p>People send to you. Choose where new posts print. Changing this keeps your connections; posts already sent stay with their original printer.</p>
+      {#if printersLoaded}
+        <label for="receiving-printer">My receiving printer</label>
+        <select id="receiving-printer" value={receivingPrinterId} disabled={busy} onchange={(event) => {
+          const id = event.currentTarget.value;
+          event.currentTarget.value = receivingPrinterId;
+          void run(async () => {
+            await api("/receiving", { method: "PUT", body: JSON.stringify({ printer_id: id || null }) });
+            await refreshPrinters();
+            notice = id ? "Receiving printer updated. Your connections stay the same." : "No receiving printer selected. Your connections stay the same.";
+          });
+        }}>
+          <option value="">Not receiving new posts</option>
+          {#each printers as printer (printer.id)}<option value={printer.id}>{printer.name}{printer.enabled ? "" : " (disabled; posts will wait)"}</option>{/each}
+        </select>
+        {#if !receivingPrinterId}<p>Choose or add a printer before people can send you posts. You can still connect with them now.</p>{/if}
+      {/if}
+      <AccountSharing {api} />
+    </section>
 
     <details class="printers">
       <summary>Printers</summary>
@@ -800,9 +846,9 @@
               <button type="button" disabled={busy || issuedToken !== null} onclick={() => rotateToken(printer)}>
                 Replace receiver credential
               </button>
-              <button type="button" disabled={busy} onclick={() => (managingPrinterId = managingPrinterId === printer.id ? "" : printer.id)} aria-expanded={managingPrinterId === printer.id}>Sharing and print settings</button>
+              <button type="button" disabled={busy} onclick={() => (managingPrinterId = managingPrinterId === printer.id ? "" : printer.id)} aria-expanded={managingPrinterId === printer.id}>Print settings</button>
               <button type="button" disabled={busy} onclick={() => deletePrinter(printer)}>Delete printer</button>
-              {#if managingPrinterId === printer.id}<PrinterSharing printerId={printer.id} {api} />{/if}
+              {#if managingPrinterId === printer.id}<PrinterSettings printerId={printer.id} {api} />{/if}
             </li>
           {/each}
         </ul>

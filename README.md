@@ -6,13 +6,13 @@ Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web 
 
 ## Accounts and connections
 
-Anyone can create an account using an email code, entirely inside Warmpost. Enter an email address, enter the code, and add a name if this is a new account. The same form handles signup and returning sign-in. Better Auth manages verified identities and sessions; Resend delivers the codes. Each printer belongs to one account. Its owner shares single-use invitation links or QR codes: accepting Bob's invitation lets Alice send to Bob's printer. It grants no management rights or reciprocal access.
+Anyone can create an account using an email code, entirely inside Warmpost. Enter an email address, enter the code, and add a name if this is a new account. The same form handles signup and returning sign-in. Better Auth manages verified identities and sessions; Resend delivers the codes. Each printer belongs to one account. People share single-use invitation links or QR codes from **Receive posts**: accepting Bob's invitation lets Alice send to Bob. Bob chooses his receiving printer; their connection survives printer changes and deletion. It grants no management rights or reciprocal access.
 
-Select one or several connected printers, or **All connections**, in the preview. Your own printers are also available for explicit selection. The audience is fixed when you send; retrying a submission cannot add recipients or duplicate deliveries. Offline and paused printers can still receive queued posts.
+Select one or several people, or **All connections**, in the preview. Accepting an invitation selects that person for your first post. Your own printers are available separately for test prints. The audience and each person’s receiving printer are fixed when you send; retrying a submission cannot add recipients, change printers or duplicate deliveries. Offline, disabled and paused printers can still receive queued posts. People with no receiving printer stay connected but cannot receive new posts; **All connections** leaves them out.
 
 Printing is allowed at any time by default. Owners can pause, set weekly hours in a named time zone, and optionally limit output per sender or in total over a rolling 24 hours. Output limits are unset initially. Waiting deliveries expire after seven days. Generous burst and queue guards protect against aggressive traffic.
 
-Replace hardware by rotating the printer's device token: connections and settings remain. Delete the printer to end that destination; someone else can then register their hardware afresh. Uncertain attempts are held for inspection and never automatically reprinted.
+Choose a different receiving printer under **Receive posts** to route new posts there. Earlier posts stay on their original printer. Replace hardware by rotating a printer's device token to preserve its settings and queue. Deleting a printer cancels its waiting posts and clears its receiving selection, while your invitations and connections remain. Uncertain attempts are held for inspection and never automatically reprinted.
 
 ## Run the web app locally
 
@@ -37,13 +37,15 @@ mise run serve
 
 Open <http://localhost:8000>. The Node service owns authentication and starts the Rust server on a private loopback port. Both use the same public origin; the browser never leaves Warmpost. The launch command uses the built frontend. For a no-email UX trial, use the isolated prototype below instead.
 
-This change starts fresh by explicit choice. Use an empty data directory for the new installation. There is no account or printer migration. Accounts and sessions live in `auth.sqlite`; printers, connections and deliveries live in `hosted.sqlite3`. Both belong to the same persistent data directory.
+Existing email-account installations upgrade automatically from database schema 3 to 4. Invitations and permissions move to their owners; a block on any live printer takes precedence when permissions are combined. Accounts with exactly one enabled printer receive there automatically; other existing accounts must choose a receiving printer. Migration preserves accounts, hardware credentials and delivery evidence. Older installations from before email accounts still require a fresh data directory. Accounts and sessions live in `auth.sqlite`; printers, connections and deliveries live in `hosted.sqlite3`. Both belong to the same persistent data directory.
 
 ## Printers and receivers
 
 1. Sign in, open **Printers**, enter a name and select **Add printer**.
 2. Copy its one-time device token into the receiver's private USB provisioning JSON. Use one receiver per printer. See [receiver setup](receiver/README.md).
-3. Share an invitation from the printer's controls, or select your own printer to test printing.
+3. Select your own printer in the preview to send a test and check the paper.
+4. Under **Receive posts**, choose **My receiving printer**, then **Create invitation**. Your first printer is selected automatically. Adding further printers never changes your selection, including a deliberate choice not to receive.
+5. Share the link or QR privately. Your friend signs in, explicitly connects and writes their first post to you. They do not need a printer.
 
 The device token authenticates hardware only. Protocol 2 firmware is required. **Last receiver contact** shows relay connectivity; **Sent to printer** records a completed Bluetooth transfer. Check paper to confirm physical output.
 
