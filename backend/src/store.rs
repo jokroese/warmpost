@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{ApiError, Result, render::Raster};
 
+mod account;
 mod delivery;
 mod firmware;
 mod pairing;
@@ -27,7 +28,7 @@ pub use social::{
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Clone)]
 pub struct Store {
@@ -75,6 +76,7 @@ impl Store {
             (6, include_str!("store/migrate_v6.sql")),
             (7, include_str!("store/migrate_v7.sql")),
             (8, include_str!("store/migrate_v8.sql")),
+            (9, include_str!("store/migrate_v9.sql")),
         ] {
             if version < target {
                 tx.execute_batch(migration)?;
@@ -120,7 +122,8 @@ impl Store {
         };
         if let Some(account) = connection
             .query_row(
-                "SELECT id, name FROM accounts WHERE issuer=?1 AND subject=?2 AND name=?3",
+                "SELECT id, name FROM accounts
+                 WHERE issuer=?1 AND subject=?2 AND name=?3 AND deleted IS NULL",
                 params![issuer, subject, name],
                 read_account,
             )
@@ -128,15 +131,20 @@ impl Store {
         {
             return Ok(account);
         }
+        let digest = account::identity_digest(issuer, subject);
         connection
             .query_row(
-                "INSERT INTO accounts (id, issuer, subject, name) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO accounts (id, issuer, subject, name)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS(SELECT 1 FROM deleted_identities WHERE digest=?5)
                  ON CONFLICT (issuer, subject) DO UPDATE SET name=excluded.name
+                 WHERE accounts.deleted IS NULL
                  RETURNING id, name",
-                params![Uuid::new_v4().to_string(), issuer, subject, name],
+                params![Uuid::new_v4().to_string(), issuer, subject, name, digest],
                 read_account,
             )
-            .map_err(Into::into)
+            .optional()?
+            .ok_or_else(account::deleted_account)
     }
 }
 

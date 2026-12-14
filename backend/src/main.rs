@@ -4,7 +4,7 @@ mod store;
 
 use std::{
     env,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,7 +14,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{Path, Query, Request, State},
+    extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -25,11 +25,11 @@ use futures_util::stream;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use auth::{Auth, RateLimit, Session};
+use auth::{Auth, KeyedRateLimit, RateLimit, Session};
 use store::{ReportState, Store};
 use warmpost_renderer as render;
 
@@ -113,19 +113,35 @@ struct App {
     auth: Auth,
     firmware: Option<firmware::Hosting>,
     render_rate: RateLimit,
+    preview_account_rate: KeyedRateLimit,
     pairing_rate: RateLimit,
+    pairing_address_rate: KeyedRateLimit,
     render_slots: Arc<Semaphore>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl App {
     fn new(store: Store, auth: Auth, firmware: Option<firmware::Hosting>) -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self::with_shutdown(store, auth, firmware, shutdown)
+    }
+
+    fn with_shutdown(
+        store: Store,
+        auth: Auth,
+        firmware: Option<firmware::Hosting>,
+        shutdown: watch::Sender<bool>,
+    ) -> Self {
         Self {
             store,
             auth,
             firmware,
             render_rate: RateLimit::per_minute(600),
+            preview_account_rate: KeyedRateLimit::per_minute(60, 4096),
             pairing_rate: RateLimit::per_minute(120),
+            pairing_address_rate: KeyedRateLimit::per_minute(30, 4096),
             render_slots: Arc::new(Semaphore::new(2)),
+            shutdown,
         }
     }
 }
@@ -152,6 +168,12 @@ struct Submit {
 #[serde(deny_unknown_fields)]
 struct UpdateGrant {
     allowed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteAccount {
+    subject: String,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +225,7 @@ struct PreviewUpload {
 fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
     Router::new()
         .route("/healthz", get(ready))
+        .route("/api/internal/delete-account", post(delete_account))
         .route("/api/session", get(current_session).delete(logout))
         .route("/api/auth/login", get(legacy_sign_in))
         .route("/api/auth/callback", get(legacy_sign_in))
@@ -335,6 +358,17 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
+fn client_address_key(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let proxy_address = peer
+        .filter(|address| address.ip().is_loopback())
+        .and_then(|_| headers.get("x-warmpost-client-ip"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<IpAddr>().ok());
+    proxy_address
+        .or_else(|| peer.map(|address| address.ip()))
+        .map_or_else(|| "unknown".to_owned(), |address| address.to_string())
+}
+
 fn canonical_id(value: &str, missing_detail: &'static str) -> Result<String> {
     if Uuid::parse_str(value).is_ok_and(|id| id.hyphenated().to_string() == value) {
         return Ok(value.to_owned());
@@ -347,6 +381,33 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
         Ok(()) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+async fn delete_account(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<StatusCode> {
+    let authenticated = headers
+        .get("x-warmpost-internal-secret")
+        .is_some_and(|secret| app.auth.verify_internal_secret(secret.as_bytes()));
+    if !authenticated {
+        return Err(ApiError::unauthorised(
+            "Request could not be authenticated.",
+        ));
+    }
+    let DeleteAccount { subject } = read_json(request, SMALL_BODY).await?;
+    if subject.is_empty()
+        || subject.len() > 255
+        || !subject.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "The account deletion request is invalid.",
+        ));
+    }
+    blocking(move || app.store.delete_identity(auth::ISSUER, &subject, now())).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn authenticate(app: &App, headers: &HeaderMap, mutation: bool) -> Result<Session> {
@@ -391,6 +452,10 @@ async fn create_preview(State(app): State<Arc<App>>, request: Request) -> Result
     let session = authenticate(&app, request.headers(), true).await?;
     app.render_rate
         .check("Too many previews. Try again in a minute.")?;
+    app.preview_account_rate.check(
+        &session.account_id,
+        "Too many previews. Try again in a minute.",
+    )?;
     let slot = app
         .render_slots
         .clone()
@@ -440,6 +505,10 @@ async fn preview_png(
     let id = canonical_id(image.strip_suffix(".png").unwrap_or_default(), MISSING)?;
     app.render_rate
         .check("Too many previews. Try again in a minute.")?;
+    app.preview_account_rate.check(
+        &session.account_id,
+        "Too many previews. Try again in a minute.",
+    )?;
     let slot = app
         .render_slots
         .clone()
@@ -635,20 +704,38 @@ async fn device_events(State(app): State<Arc<App>>, headers: HeaderMap) -> Resul
     // This stream carries hints only. It never claims or authorises a delivery. Check at
     // connection time to close the claim-to-subscribe race, then periodically while idle.
     let events = stream::unfold(
-        (app, device, tokio::time::Instant::now(), true, false, false),
-        |(app, mut device, mut last_keepalive, mut first_check, done, connected)| async move {
+        (
+            app.clone(),
+            app.shutdown.subscribe(),
+            device,
+            tokio::time::Instant::now(),
+            true,
+            false,
+            false,
+        ),
+        |(app, mut shutdown, mut device, mut last_keepalive, mut first_check, done, connected)| async move {
             if done {
                 return None;
             }
             if !connected {
                 return Some((
                     Ok::<_, std::convert::Infallible>(Bytes::from_static(b": connected\n\n")),
-                    (app, device, last_keepalive, first_check, false, true),
+                    (
+                        app,
+                        shutdown,
+                        device,
+                        last_keepalive,
+                        first_check,
+                        false,
+                        true,
+                    ),
                 ));
             }
             loop {
                 if !first_check {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if shutdown_or_timeout(&mut shutdown, Duration::from_secs(5)).await {
+                        return None;
+                    }
                 }
                 first_check = false;
 
@@ -664,7 +751,15 @@ async fn device_events(State(app): State<Arc<App>>, headers: HeaderMap) -> Resul
                             Ok::<_, std::convert::Infallible>(Bytes::from_static(
                                 b"event: work\ndata: available\n\n",
                             )),
-                            (app, device, last_keepalive, first_check, true, true),
+                            (
+                                app,
+                                shutdown,
+                                device,
+                                last_keepalive,
+                                first_check,
+                                true,
+                                true,
+                            ),
                         ));
                     }
                     Ok((false, returned_device)) => device = returned_device,
@@ -677,7 +772,15 @@ async fn device_events(State(app): State<Arc<App>>, headers: HeaderMap) -> Resul
                     last_keepalive = tokio::time::Instant::now();
                     return Some((
                         Ok(Bytes::from_static(b": keepalive\n\n")),
-                        (app, device, last_keepalive, first_check, false, true),
+                        (
+                            app,
+                            shutdown,
+                            device,
+                            last_keepalive,
+                            first_check,
+                            false,
+                            true,
+                        ),
                     ));
                 }
             }
@@ -697,6 +800,16 @@ async fn device_events(State(app): State<Arc<App>>, headers: HeaderMap) -> Resul
         HeaderValue::from_static("no"),
     );
     Ok(response)
+}
+
+async fn shutdown_or_timeout(shutdown: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        result = shutdown.changed() => result.is_err() || *shutdown.borrow(),
+        _ = tokio::time::sleep(duration) => *shutdown.borrow(),
+    }
 }
 
 async fn report(
@@ -1012,16 +1125,26 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("could not bind server socket")?;
     eprintln!("Warmpost listening on {}", listener.local_addr()?);
+    let (shutdown_tx, _) = watch::channel(false);
     axum::serve(
         listener,
-        router(Arc::new(App::new(store, auth, firmware)), static_dir),
+        router(
+            Arc::new(App::with_shutdown(
+                store,
+                auth,
+                firmware,
+                shutdown_tx.clone(),
+            )),
+            static_dir,
+        )
+        .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
+    .with_graceful_shutdown(shutdown(shutdown_tx))
     .await?;
     Ok(())
 }
 
-async fn shutdown() {
+async fn shutdown(cancel: watch::Sender<bool>) {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -1034,6 +1157,56 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+    let _ = cancel.send(true);
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sse_wait_is_interrupted_when_shutdown_is_signalled() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut shutdown_rx = shutdown_rx;
+        let wait = tokio::spawn(async move {
+            shutdown_or_timeout(&mut shutdown_rx, Duration::from_secs(30)).await
+        });
+        tokio::task::yield_now().await;
+        shutdown_tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod client_address_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_forwarded_address_from_non_loopback_peer() {
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static("x-warmpost-client-ip"),
+            HeaderValue::from_static("198.51.100.42"),
+        )]);
+        let peer = Some("203.0.113.9:43100".parse().unwrap());
+
+        assert_eq!(client_address_key(&headers, peer), "203.0.113.9");
+    }
+
+    #[test]
+    fn trusts_forwarded_address_from_loopback_proxy() {
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static("x-warmpost-client-ip"),
+            HeaderValue::from_static("198.51.100.42"),
+        )]);
+        let peer = Some("127.0.0.1:43100".parse().unwrap());
+
+        assert_eq!(client_address_key(&headers, peer), "198.51.100.42");
+    }
 }
 
 #[cfg(test)]
@@ -1114,6 +1287,14 @@ async fn register_receiver_pairing(
     let token = app.auth.device_token(request.headers())?.to_owned();
     app.pairing_rate
         .check("Receiver setup is busy. Please try again shortly.")?;
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| *address);
+    app.pairing_address_rate.check(
+        &client_address_key(request.headers(), peer),
+        "Receiver setup is busy. Please try again shortly.",
+    )?;
     let PairReceiver { claim } = read_json(request, SMALL_BODY).await?;
     blocking(move || app.store.register_receiver_pairing(&token, &claim, now())).await?;
     Ok((

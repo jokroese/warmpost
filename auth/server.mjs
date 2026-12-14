@@ -12,6 +12,7 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { emailOTP } from 'better-auth/plugins';
 import proxyAddr from 'proxy-addr';
 import { clientAddress, isLoopback, json, proxyRequest, readBody, requestHeaders } from './http.mjs';
+import { EmailSendBudget } from './email-budget.mjs';
 import { deliveryDiagnostic, resendSender } from './mail.mjs';
 
 const sendOtpPath = '/api/auth/email-otp/send-verification-otp';
@@ -19,9 +20,10 @@ const signInPath = '/api/auth/sign-in/email-otp';
 const sessionPath = '/api/auth/get-session';
 const profilePath = '/api/auth/update-user';
 const signOutPath = '/api/auth/sign-out';
+const deleteUserPath = '/api/auth/delete-user';
 const authPaths = new Map([
   [sendOtpPath, 'POST'], [signInPath, 'POST'], [sessionPath, 'GET'],
-  [profilePath, 'POST'], [signOutPath, 'POST'],
+  [profilePath, 'POST'], [signOutPath, 'POST'], [deleteUserPath, 'POST'],
 ]);
 const legacyPaths = new Set(['login', 'signup', 'email', 'account', 'callback'].map(path => `/api/auth/${path}`));
 const backendBind = '127.0.0.1:8001';
@@ -68,8 +70,10 @@ export function readConfig(env = process.env) {
 
   const secret = required(env, 'WARMPOST_AUTH_SECRET');
   if (secret.length < 32) throw new Error('WARMPOST_AUTH_SECRET must have at least 32 characters.');
+  const internalSecret = required(env, 'WARMPOST_SESSION_SECRET');
+  if (internalSecret.length < 32) throw new Error('WARMPOST_SESSION_SECRET must have at least 32 characters.');
   return {
-    origin, host, port, backend, unmanaged, secret,
+    origin, host, port, backend, unmanaged, secret, internalSecret,
     trustProxy: proxyAddr.compile(trustedProxies),
     backendBinary: env.WARMPOST_BACKEND_BINARY || 'warmpost-server',
     dataDir: env.WARMPOST_DATA || '.data',
@@ -153,6 +157,10 @@ async function handleAuth(req, res, url, auth, delivery, headers, sendsInFlight)
   if (mailStatus.failed) {
     return json(res, 502, { code: 'EMAIL_DELIVERY_FAILED', message: 'Could not send a sign-in code. Try again.' });
   }
+  if (mailStatus.budgetExceeded) {
+    res.setHeader('Retry-After', String(mailStatus.retryAfter));
+    return json(res, 429, { code: 'OTP_SEND_BUDGET_EXHAUSTED', message: 'Too many sign-in codes requested. Try again later.' });
+  }
   if (url.pathname === signOutPath && response.ok && request.headers.has('cookie')) {
     // Better Auth clears its cookies even if deleting the stored session failed.
     try {
@@ -187,6 +195,7 @@ export async function startAuthService(config = readConfig(), { sendEmail = rese
   let localOrigin;
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
+    const emailBudget = new EmailSendBudget(db);
     const authOptions = {
       appName: 'Warmpost',
       baseURL: config.origin.origin,
@@ -196,6 +205,23 @@ export async function startAuthService(config = readConfig(), { sendEmail = rese
       logger: { disabled: true },
       telemetry: { enabled: false },
       session: { expiresIn: 7 * 86400, updateAge: 86400, cookieCache: { enabled: false } },
+      user: { deleteUser: {
+        enabled: true,
+        async beforeDelete(user) {
+          const response = await fetch(new URL('/api/internal/delete-account', config.backend), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-warmpost-internal-secret': config.internalSecret,
+            },
+            body: JSON.stringify({ subject: user.id }),
+            redirect: 'error',
+            signal: AbortSignal.timeout(5000),
+          });
+          await response.body?.cancel();
+          if (!response.ok) throw new Error('Could not remove Warmpost account data.');
+        },
+      } },
       advanced: {
         useSecureCookies: config.origin.protocol === 'https:',
         ipAddress: { ipAddressHeaders: ['x-warmpost-client-ip'] },
@@ -214,6 +240,13 @@ export async function startAuthService(config = readConfig(), { sendEmail = rese
         otpLength: 6, expiresIn: 300, allowedAttempts: 3, storeOTP: 'encrypted', resendStrategy: 'reuse',
         async sendVerificationOTP({ email, otp }) {
           // Better Auth awaits this callback but converts a rejection to success.
+          const budget = emailBudget.reserve(email);
+          if (!budget.allowed) {
+            const status = delivery.getStore();
+            status.budgetExceeded = true;
+            status.retryAfter = budget.retryAfter;
+            return;
+          }
           try { await sendEmail({ email, otp }); }
           catch (error) {
             delivery.getStore().failed = true;
@@ -258,6 +291,10 @@ export async function startAuthService(config = readConfig(), { sendEmail = rese
         }
         const address = clientAddress(req, config.trustProxy);
         const legacy = legacyPaths.has(url.pathname) && ['GET', 'HEAD'].includes(req.method);
+        if (url.pathname.startsWith('/api/internal/')) {
+          req.resume();
+          return json(res, 404, { error: 'Not found.' });
+        }
         if (isAuthPath(url.pathname) && !legacy) {
           const headers = requestHeaders(req, address);
           if (localAuth) headers[localAuthHeader] = '1';

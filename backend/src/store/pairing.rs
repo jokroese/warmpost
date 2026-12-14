@@ -82,7 +82,7 @@ impl Store {
     ) -> Result<Printer> {
         let claim = digest(claim)?;
         let name = printer_name(name)?;
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let (token,expires,printer):(Vec<u8>,i64,Option<String>)=tx.query_row("SELECT token_digest,expires,printer_id FROM receiver_pairings WHERE claim_digest=?1",[claim],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or_else(missing)?;
             if let Some(printer)=printer {return tx.query_row("SELECT * FROM printers WHERE id=?1 AND owner_id=?2 AND token_digest=?3 AND deleted IS NULL",params![printer,account,token],Printer::read).optional()?.ok_or_else(missing);}
             if expires<=now{return Err(missing());}

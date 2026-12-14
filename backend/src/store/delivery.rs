@@ -100,11 +100,12 @@ fn current_report(
     id: &str,
     digest: &str,
 ) -> Result<CurrentReport> {
-    let (current, stored_digest) = connection
+    let (current, stored_digest, author_deleted) = connection
         .query_row(
             "SELECT d.state, d.claimed, d.received, d.attempted_at IS NOT NULL AS attempted,
-                    p.author_id, p.sha256
+                    p.author_id, p.sha256, a.deleted IS NOT NULL AS author_deleted
              FROM deliveries d JOIN posts p ON p.id=d.post_id
+             JOIN accounts a ON a.id=p.author_id
              WHERE d.printer_id=?1 AND d.id=?2",
             params![printer, id],
             |row| {
@@ -119,12 +120,15 @@ fn current_report(
                         author_id: row.get("author_id")?,
                     },
                     row.get::<_, String>("sha256")?,
+                    row.get::<_, bool>("author_deleted")?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| ApiError::missing("Delivery not found."))?;
-    if stored_digest != digest {
+    // A deleted author's fingerprint is erased. The authenticated receiver
+    // can still reconcile its journal against the terminal delivery state.
+    if !author_deleted && stored_digest != digest {
         return Err(ApiError::conflict(
             "The raster digest does not match this delivery.",
         ));

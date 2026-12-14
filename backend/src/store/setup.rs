@@ -46,7 +46,7 @@ impl Store {
         let code = hex::encode(random);
         let digest: [u8; 32] = Sha256::digest(code.as_bytes()).into();
         let id = Uuid::new_v4().to_string();
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             // Starting again invalidates the previous unfinished attempt.
             tx.execute("DELETE FROM receiver_setups WHERE account_id=?1 AND (printer_id IS NULL OR expires<=?2)", params![account, now])?;
             tx.execute("INSERT INTO receiver_setups(id,account_id,name,code_digest,expires) VALUES(?1,?2,?3,?4,?5)", params![id,account,name,digest,now+LIFETIME])?;
@@ -74,7 +74,7 @@ impl Store {
     }
 
     pub fn cancel_receiver_setup(&self, account: &str, id: &str, now: i64) -> Result<()> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let changed = tx.execute("UPDATE receiver_setups SET cancelled=?3 WHERE id=?1 AND account_id=?2 AND printer_id IS NULL", params![id,account,now])?;
             if changed == 0 { return Err(unavailable()); }
             Ok(())

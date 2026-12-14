@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { EmailSendBudget } from './email-budget.mjs';
 import { deliveryDiagnostic, resendSender } from './mail.mjs';
 import { readConfig, startAuthService } from './server.mjs';
 
@@ -16,6 +17,7 @@ const sessionPath = '/api/auth/get-session?disableRefresh=true';
 const configEnv = {
   WARMPOST_ORIGIN: origin,
   WARMPOST_AUTH_SECRET: 'ed8bd5410fcd65256dd77f743587f8fe92e88689c4c0db46866ee289f84d39b6e',
+  WARMPOST_SESSION_SECRET: 'ed8bd5410fcd65256dd77f743587f8fe92e88689c4c0db46866ee289f84d39b6e',
   RESEND_API_KEY: 're_test_key',
   WARMPOST_EMAIL_FROM: 'Warmpost <post@example.test>',
   WARMPOST_EDGE_BIND: '127.0.0.1:0',
@@ -189,6 +191,38 @@ test('resends reuse a delivered code after an email failure', async t => {
   assert.equal(verified.status, 200, verified.body);
 });
 
+test('recipient email budget is enforced and persists across service restarts', async t => {
+  const { app, config, dependencies, emails } = await fixture(t);
+  const body = { email, type: 'sign-in' };
+  for (let attempt = 0; attempt < 5; attempt++) {
+    assert.equal((await post(app, sendPath, body)).status, 200);
+  }
+  const limited = await post(app, sendPath, body);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.json().code, 'OTP_SEND_BUDGET_EXHAUSTED');
+  assert.match(limited.headers['retry-after'], /^\d+$/);
+  assert.equal(emails.length, 5);
+
+  await app.close();
+  const restarted = await startAuthService(config, dependencies);
+  t.after(() => restarted.close());
+  const stillLimited = await post(restarted, sendPath, body);
+  assert.equal(stillLimited.status, 429);
+  assert.equal(emails.length, 5);
+});
+
+test('global email budget caps sends across recipients and releases capacity after the window', t => {
+  let now = 10_000;
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const budget = new EmailSendBudget(db, { now: () => now, recipientPerHour: 5, globalPerHour: 2 });
+  assert.deepEqual(budget.reserve('one@example.test'), { allowed: true });
+  assert.deepEqual(budget.reserve('two@example.test'), { allowed: true });
+  assert.deepEqual(budget.reserve('three@example.test'), { allowed: false, retryAfter: 3600 });
+  now += 60 * 60 * 1000;
+  assert.deepEqual(budget.reserve('three@example.test'), { allowed: true });
+});
+
 test('a concurrent first send cannot queue a second sign-in code', { timeout: 3_000 }, async t => {
   const ready = Promise.withResolvers();
   const finish = Promise.withResolvers();
@@ -324,6 +358,50 @@ test('an unexpected backend launch failure stops the managed edge', async t => {
   }));
   assert.equal(await app.exited, true);
   assert.equal(app.server.listening, false);
+});
+
+test('account deletion removes service data before revoking the identity', async t => {
+  let allowDeletion = false;
+  const calls = [];
+  const backend = await mockBackend(t, async (req, res) => {
+    if (req.url !== '/api/internal/delete-account') return res.writeHead(404).end();
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    calls.push({
+      body: JSON.parse(Buffer.concat(parts).toString()),
+      secret: req.headers['x-warmpost-internal-secret'],
+    });
+    res.writeHead(allowDeletion ? 204 : 503).end();
+  });
+  const { app, config, emails } = await fixture(t, { backend });
+  assert.equal((await post(app, '/api/internal/delete-account', { subject: 'forged' }, {
+    headers: { 'x-warmpost-internal-secret': configEnv.WARMPOST_SESSION_SECRET },
+  })).status, 404);
+  assert.equal((await post(app, sendPath, { email, type: 'sign-in' })).status, 200);
+  const signedIn = await post(app, verifyPath, { email, otp: emails[0].otp });
+  assert.equal(signedIn.status, 200, signedIn.body);
+  const headers = { Cookie: cookie(signedIn) };
+  const subject = signedIn.json().user.id;
+
+  const blocked = await post(app, '/api/auth/delete-user', {}, { headers });
+  assert.notEqual(blocked.status, 200);
+  assert.equal((await send(app, sessionPath, { local: true, headers })).json().user.id, subject);
+
+  allowDeletion = true;
+  const deleted = await post(app, '/api/auth/delete-user', {}, { headers });
+  assert.equal(deleted.status, 200, deleted.body);
+  assert.equal((await send(app, sessionPath, { local: true, headers })).json(), null);
+  {
+    const db = new DatabaseSync(join(config.dataDir, 'auth.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM user WHERE id=?').get(subject).count, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM session WHERE userId=?').get(subject).count, 0);
+    } finally { db.close(); }
+  }
+  assert.deepEqual(calls, [
+    { body: { subject }, secret: configEnv.WARMPOST_SESSION_SECRET },
+    { body: { subject }, secret: configEnv.WARMPOST_SESSION_SECRET },
+  ]);
 });
 
 test('config requires an origin, auth secret and provider configuration', () => {

@@ -46,7 +46,7 @@ Deliver an authored post to an explicitly chosen audience.
 
 ### Operational principle
 
-An author composes a post, selects recipients, previews it and sends. Each recipient gets an independent delivery, including when temporarily unavailable.
+An author composes a post and selects recipients on Home. A local print preview updates automatically; Send uses the current rendered raster. Each recipient gets an independent delivery, including when temporarily unavailable.
 
 ### Parameters
 
@@ -60,7 +60,7 @@ Author, recipient and content.
 
 ### Actions
 
-Compose, select audience, preview, send, accept delivery, expire undelivered content.
+Compose, select audience, render preview, send, accept delivery, expire undelivered content.
 
 ### Rules
 
@@ -75,6 +75,7 @@ Compose, select audience, preview, send, accept delivery, expire undelivered con
 - Delivery outcomes are independent for each recipient.
 - Successful submission does not imply immediate or completed printing.
 - A post cannot be recalled from paper.
+- An unresolved submission is retried with the same audience and idempotency key; a new draft cannot silently replace it.
 
 There is no broadcast classification. Selecting everyone individually has the same meaning as choosing "All connections".
 
@@ -116,6 +117,11 @@ Queue, configure, pause, resume, attempt printing, record outcome, cancel, expir
 - Uncertain print attempts are not automatically repeated.
 - Current printer problems remain visible and actionable without creating a browsable post archive.
 - Minimal internal records support queuing, recovery and duplicate prevention.
+- A recognised paper-out state may become retryable after a physical validation trial. An ambiguous post-authorisation error remains uncertain.
+
+## Account departure
+
+Deleting an account stops its future activity, cancels waiting deliveries to its printers and waiting posts it authored, removes its printable content, and revokes its invitations, permissions and receiver credentials. A durable identity tombstone prevents a partly completed deletion from recreating the application account. Content-free delivery outcomes may remain temporarily for device reconciliation; physical output already authorised cannot be recalled.
 
 ## Composition
 
