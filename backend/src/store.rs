@@ -27,7 +27,7 @@ pub use social::{
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Clone)]
 pub struct Store {
@@ -74,6 +74,7 @@ impl Store {
             (5, include_str!("store/migrate_v5.sql")),
             (6, include_str!("store/migrate_v6.sql")),
             (7, include_str!("store/migrate_v7.sql")),
+            (8, include_str!("store/migrate_v8.sql")),
         ] {
             if version < target {
                 tx.execute_batch(migration)?;

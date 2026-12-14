@@ -46,6 +46,12 @@ pub struct FirmwareStatus {
     pub attempted_sequence: Option<u32>,
     pub attempted_version: Option<String>,
     pub outcome: Option<FirmwareOutcome>,
+    #[serde(default)]
+    pub watchdog_event_id: Option<String>,
+    #[serde(default)]
+    pub last_reset_reason: Option<String>,
+    #[serde(default)]
+    pub last_progress_stage: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +59,8 @@ pub struct ReportedFirmware {
     #[serde(flatten)]
     status: FirmwareStatus,
     reported_at: i64,
+    watchdog_reset_count: u32,
+    last_watchdog_reported_at: Option<i64>,
 }
 
 impl ReportedFirmware {
@@ -66,8 +74,13 @@ impl ReportedFirmware {
                 attempted_sequence: row.get("firmware_attempted_sequence")?,
                 attempted_version: row.get("firmware_attempted_version")?,
                 outcome: row.get("firmware_outcome")?,
+                watchdog_event_id: row.get("watchdog_event_id")?,
+                last_reset_reason: row.get("watchdog_reset_reason")?,
+                last_progress_stage: row.get("watchdog_progress_stage")?,
             },
             reported_at,
+            watchdog_reset_count: row.get("watchdog_reset_count")?,
+            last_watchdog_reported_at: row.get("watchdog_reported_at")?,
         }))
     }
 }
@@ -102,7 +115,13 @@ impl Store {
             device.verify(tx)?;
             tx.execute(
                 "UPDATE printers SET firmware_installed_version=?2, firmware_attempted_sequence=?3,
-                 firmware_attempted_version=?4, firmware_outcome=?5, firmware_reported_at=?6
+                 firmware_attempted_version=?4, firmware_outcome=?5, firmware_reported_at=?6,
+                 watchdog_reset_count=watchdog_reset_count + CASE
+                    WHEN ?7 IS NOT NULL AND watchdog_event_id IS NOT ?7 THEN 1 ELSE 0 END,
+                 watchdog_event_id=coalesce(?7, watchdog_event_id),
+                 watchdog_reset_reason=CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE watchdog_reset_reason END,
+                 watchdog_progress_stage=CASE WHEN ?7 IS NOT NULL THEN ?9 ELSE watchdog_progress_stage END,
+                 watchdog_reported_at=CASE WHEN ?7 IS NOT NULL THEN ?6 ELSE watchdog_reported_at END
                  WHERE id=?1",
                 params![
                     device.id,
@@ -111,6 +130,9 @@ impl Store {
                     status.attempted_version,
                     status.outcome.as_ref().map(FirmwareOutcome::as_str),
                     now,
+                    status.watchdog_event_id,
+                    status.last_reset_reason,
+                    status.last_progress_stage,
                 ],
             )?;
             Ok(())

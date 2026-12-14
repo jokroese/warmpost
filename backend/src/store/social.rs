@@ -257,7 +257,9 @@ impl Store {
                 .query_row(
                     "UPDATE printers SET token_digest=?3, last_contact=NULL,
                         firmware_installed_version=NULL, firmware_attempted_version=NULL,
-                        firmware_attempted_sequence=NULL, firmware_outcome=NULL, firmware_reported_at=NULL
+                        firmware_attempted_sequence=NULL, firmware_outcome=NULL, firmware_reported_at=NULL,
+                        watchdog_event_id=NULL, watchdog_reset_count=0, watchdog_reset_reason=NULL,
+                        watchdog_progress_stage=NULL, watchdog_reported_at=NULL
                      WHERE id=?1 AND owner_id=?2 AND deleted IS NULL RETURNING *",
                     params![id, account, token_digest],
                     Printer::read,

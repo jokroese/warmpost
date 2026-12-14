@@ -114,6 +114,12 @@ header button {
 .printer-freshness {
   color: #555;
 }
+.printer-watchdog-warning {
+  border-left: 3px solid #b45309;
+  color: #78350f;
+  margin: 8px 0;
+  padding-left: 8px;
+}
 
 h3 {
   font-size: 1rem;

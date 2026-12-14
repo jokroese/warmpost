@@ -478,6 +478,20 @@ async fn receiver_status(State(app): State<Arc<App>>, request: Request) -> Resul
             .as_deref()
             .is_some_and(|version| !valid_version(version))
         || (report.attempted_sequence.is_some() && report.outcome.is_none())
+        || report
+            .watchdog_event_id
+            .as_deref()
+            .is_some_and(|id| !valid_watchdog_event_id(id))
+        || report
+            .last_reset_reason
+            .as_deref()
+            .is_some_and(|reason| !valid_watchdog_label(reason))
+        || report
+            .last_progress_stage
+            .as_deref()
+            .is_some_and(|stage| !valid_watchdog_label(stage))
+        || (report.watchdog_event_id.is_some()
+            && (report.last_reset_reason.is_none() || report.last_progress_stage.is_none()))
     {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -486,4 +500,19 @@ async fn receiver_status(State(app): State<Arc<App>>, request: Request) -> Resul
     }
     blocking(move || app.store.record_firmware(&device, report, now())).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn valid_watchdog_event_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_watchdog_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 48
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }

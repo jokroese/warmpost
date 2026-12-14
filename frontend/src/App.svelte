@@ -16,6 +16,11 @@
     attempted_version: string | null;
     outcome: "succeeded" | "rejected" | "failed_trial" | "interrupted" | null;
     reported_at: number;
+    watchdog_event_id: string | null;
+    watchdog_reset_count: number;
+    last_reset_reason: string | null;
+    last_progress_stage: string | null;
+    last_watchdog_reported_at: number | null;
   };
   type Printer = {
     id: string;
@@ -899,6 +904,18 @@
                   <dd>Unavailable until the receiver reports firmware status</dd>
                 {/if}
               </dl>
+              {#if printer.firmware && printer.firmware.watchdog_reset_count > 0}
+                <p class="printer-watchdog-warning" role="status">
+                  Receiver restarted after {printer.firmware.last_reset_reason ?? "an unexpected"} reset
+                  ({printer.firmware.watchdog_reset_count} {printer.firmware.watchdog_reset_count === 1 ? "time" : "times"}).
+                  {#if printer.firmware.last_progress_stage}
+                    Last progress stage: {printer.firmware.last_progress_stage}.
+                  {/if}
+                  {#if printer.firmware.last_watchdog_reported_at !== null}
+                    Reported {dateFormat.format(printer.firmware.last_watchdog_reported_at * 1000)}.
+                  {/if}
+                </p>
+              {/if}
               {#if editingPrinter?.id === printer.id}
                 <form onsubmit={renamePrinter}>
                   <label for={`printer-name-${printer.id}`}>Printer name</label>

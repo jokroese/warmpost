@@ -386,6 +386,9 @@ async fn receiver_status_is_independent_of_printing_and_visible_only_to_its_owne
         "attempted_version": "0.4.2",
         "attempted_sequence": 42,
         "outcome": "failed_trial",
+        "watchdog_event_id": "0123456789abcdef0123456789abcdef",
+        "last_reset_reason": "watchdog",
+        "last_progress_stage": "idle_wait",
     });
 
     let before = now();
@@ -400,6 +403,12 @@ async fn receiver_status_is_independent_of_printing_and_visible_only_to_its_owne
         .await
         .status(),
         StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        request(&app, "POST", STATUS, Some(report.clone()), &[receiver])
+            .await
+            .status(),
+        StatusCode::NO_CONTENT,
     );
     assert_eq!(
         request(&app, "POST", STATUS, Some(report.clone()), &[receiver])
@@ -429,16 +438,87 @@ async fn receiver_status_is_independent_of_printing_and_visible_only_to_its_owne
         response_json(request(&app, "GET", "/api/printers", None, &[("cookie", &cookie)]).await)
             .await;
     let mut firmware = printers[0]["firmware"].clone();
-    let reported_at = firmware
-        .as_object_mut()
-        .unwrap()
-        .remove("reported_at")
-        .unwrap()
-        .as_i64()
-        .unwrap();
+    let object = firmware.as_object_mut().unwrap();
+    let reported_at = object.remove("reported_at").unwrap().as_i64().unwrap();
+    assert_eq!(object.remove("watchdog_reset_count").unwrap(), 1);
+    assert!(object.remove("last_watchdog_reported_at").unwrap().is_i64());
     assert!((before..=now()).contains(&reported_at));
     assert_eq!(firmware, report);
     assert_eq!(printers[0]["enabled"], false);
+
+    let second_event = json!({
+        "installed_version": "0.4.1",
+        "attempted_version": "0.4.2",
+        "attempted_sequence": 42,
+        "outcome": "failed_trial",
+        "watchdog_event_id": "fedcba9876543210fedcba9876543210",
+        "last_reset_reason": "watchdog",
+        "last_progress_stage": "idle_wait",
+    });
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            STATUS,
+            Some(second_event.clone()),
+            &[receiver]
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let after_second =
+        response_json(request(&app, "GET", "/api/printers", None, &[("cookie", &cookie)]).await)
+            .await;
+    assert_eq!(after_second[0]["firmware"]["watchdog_reset_count"], 2);
+    assert_eq!(
+        after_second[0]["firmware"]["watchdog_event_id"],
+        second_event["watchdog_event_id"]
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            STATUS,
+            Some(json!({
+                "installed_version": "0.4.2",
+                "attempted_sequence": null,
+                "attempted_version": null,
+                "outcome": null,
+            })),
+            &[receiver],
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let after_normal_report =
+        response_json(request(&app, "GET", "/api/printers", None, &[("cookie", &cookie)]).await)
+            .await;
+    assert_eq!(
+        after_normal_report[0]["firmware"]["watchdog_reset_count"],
+        2
+    );
+    assert_eq!(
+        after_normal_report[0]["firmware"]["last_progress_stage"],
+        "idle_wait"
+    );
+
+    let malformed_event = json!({
+        "installed_version": "0.4.1",
+        "attempted_sequence": null,
+        "attempted_version": null,
+        "outcome": null,
+        "watchdog_event_id": "not-a-valid-id",
+        "last_reset_reason": "watchdog",
+        "last_progress_stage": "idle_wait",
+    });
+    assert_eq!(
+        request(&app, "POST", STATUS, Some(malformed_event), &[receiver])
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
     assert_eq!(
         response_json(
             request(
