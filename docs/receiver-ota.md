@@ -152,6 +152,17 @@ once the report is accepted.
 
 ## Recovery acceptance test
 
+Capture logs with `python3 receiver/tools/monitor.py PORT --log LOGFILE`
+(requires pyserial). It opens the port with DTR and RTS deasserted and sends
+no serial commands. Attach before starting the experiment: OS drivers can
+still change control lines when a port opens. The reader stops on disconnect
+rather than reopening during recovery. A USB reset during an acceptance test
+invalidates that test; require the hardware watchdog reset reason in its log.
+Do not use `espflash monitor --no-reset` as a passive
+observer: espflash 4.5.0 still enters its initial flasher connection using the
+default `--before default-reset`; `--no-reset` only controls a later monitor
+reset. That can stop the application and invalidate a recovery experiment.
+
 Run this on the pre-release board with no active print. Build a version containing
 `-test` with `WARMPOST_RECOVERY_TEST=stall` or `WARMPOST_RECOVERY_TEST=panic`.
 The first stops the main task; the second executes an illegal instruction through
