@@ -132,3 +132,20 @@ marks itself valid, the ESP-IDF bootloader returns to the previous slot. A
 failed trial does not restore the device if the bootloader itself or the OTA
 metadata was overwritten; OTA writes must never touch the bootloader,
 partition-table or `wp_store` regions.
+
+## Stalled receiver recovery
+
+After a confirmed boot, the receiver keeps a ten-minute hardware watchdog
+running. The normal idle stream waits at most five minutes, and printing and
+image downloads have shorter deadlines. The main delivery loop feeds the
+watchdog when it starts another iteration. If progress stops, the watchdog
+restarts the receiver, which checks the active release again after reconnecting.
+
+The last main-loop stage is kept in RTC fast RAM across a watchdog reset. On
+the next successful Warmpost contact, the receiver reports that stage with a
+unique watchdog event ID. The server counts each ID once and keeps the latest
+watchdog warning in the owner's Printers screen even after later ordinary
+firmware reports. This makes a recovered stall visible for investigation.
+RTC RAM does not survive power removal: if power is cut before the receiver
+can report the event, its stage may be lost. The server's record is durable
+once the report is accepted.
