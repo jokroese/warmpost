@@ -48,20 +48,27 @@ impl Key {
     }
 }
 
-pub fn lower_hex<const N: usize>(encoded: &[u8]) -> Option<[u8; N]> {
-    if encoded.len() != N * 2 {
+pub const fn lower_hex<const N: usize>(input: &[u8]) -> Option<[u8; N]> {
+    const fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+    if input.len() != N * 2 {
         return None;
     }
-    let nibble = |byte| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    let mut decoded = [0; N];
-    for (value, pair) in decoded.iter_mut().zip(encoded.chunks_exact(2)) {
-        *value = nibble(pair[0])? << 4 | nibble(pair[1])?;
+    let mut result = [0; N];
+    let mut index = 0;
+    while index < N {
+        let (Some(a), Some(b)) = (nibble(input[index * 2]), nibble(input[index * 2 + 1])) else {
+            return None;
+        };
+        result[index] = a << 4 | b;
+        index += 1;
     }
-    Some(decoded)
+    Some(result)
 }
 
 struct DeliveryId<'a>(&'a [u8; 16]);

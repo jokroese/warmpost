@@ -17,6 +17,7 @@ required-features = ["host-cli"]
 
 [features]
 ble-lifecycle-test = ["device"]
+ota-trial-fail-test = ["device"]
 host-cli = ["dep:libc", "dep:serde_json"]
 device = [
     "dep:embassy-sync", "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",
@@ -25,10 +26,11 @@ device = [
     "dep:esp-hal", "dep:esp-println", "dep:esp-radio", "dep:esp-rtos",
     "dep:esp-storage", "dep:httparse", "dep:mbedtls-rs", "dep:mbedtls-rs-sys",
     "dep:rand_core", "dep:static_cell", "dep:tinyrlibc", "dep:trouble-host",
-    "dep:heapless", "dep:serde", "dep:serde-json-core", "dep:time",
+    "dep:time",
 ]
 
 [dependencies]
+base64 = { version = "0.22.1", default-features = false }
 embassy-sync = { version = "0.8", optional = true }
 sha2 = { version = "0.10.9", default-features = false }
 libc = { version = "0.2", optional = true }
@@ -47,13 +49,14 @@ esp-println = { version = "0.17", features = ["esp32s3"], optional = true }
 esp-radio = { version = "0.18", features = ["esp32s3", "unstable", "wifi", "ble", "coex"], optional = true }
 esp-rtos = { version = "0.3", features = ["esp32s3", "embassy", "esp-radio"], optional = true }
 esp-storage = { version = "0.9", features = ["esp32s3"], optional = true }
-heapless = { version = "0.8", features = ["serde"], optional = true }
+ed25519-dalek = { version = "2.2", default-features = false }
+heapless = { version = "0.8", features = ["serde"] }
 httparse = { version = "1", default-features = false, optional = true }
 mbedtls-rs = { version = "0.4", features = ["hook-wall-clock", "embassy-time", "use-gcc"], optional = true }
 mbedtls-rs-sys = { version = "0.4", optional = true }
 rand_core = { version = "0.10", optional = true }
-serde = { version = "1", default-features = false, features = ["derive"], optional = true }
-serde-json-core = { version = "0.6", optional = true }
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde-json-core = "0.6"
 static_cell = { version = "2", optional = true }
 time = { version = "=0.3.47", default-features = false, optional = true }
 tinyrlibc = { version = "0.5", default-features = false, features = ["memchr"], optional = true }
