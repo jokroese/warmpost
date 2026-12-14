@@ -33,7 +33,7 @@ bundle under the ignored `receiver/target/candidate/` directory:
   bundle. The bootloader comes from ESP-IDF v5.3.1 with
   `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`.
 
-For the first install, back up the complete 4 MiB flash before writing anything.
+For the first install, back up the complete 4 MiB flash before writing anything. On the current pre-release board, the backup is `receiver/target/private/supermini-before-ota.bin`.
 Write the bootloader at `0x0`, the partition table at `0x8000`, and
 `initial-app.bin` at `0x10000`. Use a watchdog reset after flashing. This first
 install replaces the bootloader and partition table; routine OTA upgrades write
@@ -90,7 +90,7 @@ hex characters in `signature`. The signature covers the decoded manifest bytes
 exactly. The image must be 304–1,572,864 bytes and its digest and size must
 match the signed values.
 
-Set `WARMPOST_OTA_OPERATOR_TOKEN` to the configured `wp_ota_` token, then stage
+Configure the server with `WARMPOST_FIRMWARE_PUBLIC_KEY` set to the 64-character value in `receiver/firmware-public-key.hex`, and set `WARMPOST_OTA_OPERATOR_TOKEN` to a separately generated `wp_ota_` token. Both are server environment variables; the operator token is also needed locally by the publication command. Keep that token private. Then stage
 the candidate. Uploading does not activate it:
 
 ```sh
@@ -123,8 +123,10 @@ with each receiver's device credential.
 
 ## First-device trial
 
-Do not activate a release until the first installed device has checked in,
-downloaded the candidate and completed its rollback trial. Keep a USB recovery
+First install and check the OTA baseline over USB. Then upload and activate one
+signed release; activation is what makes the candidate visible to the device.
+Observe its download, boot trial and confirmation before publishing another
+release. Keep a USB recovery
 path and the full flash backup for the board. If a trial fails before the app
 marks itself valid, the ESP-IDF bootloader returns to the previous slot. A
 failed trial does not restore the device if the bootloader itself or the OTA
