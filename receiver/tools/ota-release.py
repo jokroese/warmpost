@@ -117,7 +117,7 @@ def sign(args: argparse.Namespace) -> None:
 
 
 def request(url: str, method: str, body: bytes | None = None, token: str | None = None) -> None:
-    headers = {}
+    headers = {"User-Agent": "Warmpost-OTA/1"}
     if body is not None:
         headers["Content-Type"] = "application/octet-stream"
     if token:
