@@ -9,7 +9,9 @@
   let jobDetail = "";
   let online = false;
   let waiting = false;
+  let claimStatus = "Waiting for your receiver to connect.";
   let checking = Boolean(claimCode);
+  let lookupBusy = false;
   type Saved = { printer_id: string; name: string; testKey?: string; previewId?: string; jobId?: string; confirmed?: boolean };
   let saved: Saved | null = null;
   let name = "My printer";
@@ -46,10 +48,12 @@
     persist();
   }
   async function checkExisting() {
+    if (lookupBusy || stopped) return;
+    lookupBusy = true;
     checking = true;
     error = "";
     try {
-      const printer = await (await api("/receiver-pairings/lookup", { method: "POST", body: JSON.stringify({ claim: claimCode }) })).json();
+      const printer = await (await api("/receiver-pairings/lookup", { method: "POST", signal: AbortSignal.timeout(15000), body: JSON.stringify({ claim: claimCode }) })).json();
       if (printer) {
         rememberPrinter(printer);
         waiting = false;
@@ -61,16 +65,25 @@
       if (waiting) void tryClaim();
     } catch {
       error = "Could not check this receiver. Check your internet connection and try again.";
-    }
+    } finally { lookupBusy = false; }
   }
   async function tryClaim() {
-    if (!claimCode || busy || stopped || !navigator.onLine) return;
+    if (!claimCode || busy || stopped) return;
+    if (!navigator.onLine) {
+      claimStatus = "Your phone is offline. Reconnect to home Wi-Fi, then return to this tab.";
+      return;
+    }
+    claimStatus = "Checking whether your receiver has connected…";
     await run(async () => {
       let response: Response;
       try {
-        response = await api("/receiver-pairings/claim", { method: "POST", body: JSON.stringify({ name, claim: claimCode }) });
+        response = await api("/receiver-pairings/claim", { method: "POST", signal: AbortSignal.timeout(15000), body: JSON.stringify({ name, claim: claimCode }) });
       } catch (failure) {
-        if ((failure as { status?: number }).status === 404) return;
+        if ((failure as { status?: number }).status === 404) {
+          claimStatus = "Your receiver has not registered with Warmpost yet. If you have already entered Wi-Fi details, reopen the receiver setup page and check the connection or retry saved setup.";
+          return;
+        }
+        claimStatus = "Could not check the receiver. Check your internet connection and try again.";
         throw failure;
       }
       const printer = await response.json();
@@ -117,10 +130,23 @@
       const start = JSON.parse(sessionStorage.getItem("warmpost.receiver-start") || "null");
       if (claimCode && start?.code === claimCode) { name = start.name; waiting = true; }
     } catch {}
+    const resume = () => {
+      if (document.hidden || !claimCode) return;
+      if (checking) void checkExisting();
+      else if (waiting) void tryClaim();
+    };
+    window.addEventListener("online", resume);
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
     if (claimCode) void checkExisting();
     if (claimCode) void tick().then(() => heading?.focus());
     void refresh(); const timer = setInterval(() => { if (waiting && !checking) void tryClaim(); else if (!busy && !saved?.confirmed) void refresh(); }, 5000);
-    return () => { stopped = true; clearInterval(timer); };
+    return () => {
+      stopped = true; clearInterval(timer);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
   });
 </script>
 <section aria-labelledby="receiver-setup-title">
@@ -132,13 +158,13 @@
   {:else if claimCode}
     {#if waiting}
       <ol>
-        <li>Keep this tab open. Join the Warmpost Wi-Fi network shown on your receiver’s setup card.</li>
+        <li>Keep this tab open and join your receiver’s Warmpost Wi-Fi network.</li>
         <li>Open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">the receiver setup page</a>. Choose your home Wi-Fi and printer.</li>
         <li>After connecting, the hotspot will close. Return to this tab.</li>
       </ol>
-      <p role="status">Waiting for your receiver. This page will continue automatically when it connects.</p>
+      <p role="status">{claimStatus} This page checks automatically and will continue when the receiver connects.</p>
       <details><summary>Still waiting?</summary><p>If your phone has not reconnected, select your home Wi-Fi in Settings. If the receiver hotspot is still visible, return to its setup page to check for an error.</p></details>
-      <button disabled={busy} onclick={tryClaim}>Check connection</button>
+      <button disabled={busy} onclick={tryClaim}>{busy ? "Checking connection…" : "Check connection"}</button>
     {:else}
     <p>Choose a name, then we’ll connect this receiver to your home Wi-Fi.</p>
     <form onsubmit={claim}><label for="setup-printer-name">Printer name</label><input id="setup-printer-name" required maxlength="60" bind:value={name} disabled={busy}><button disabled={busy || !name.trim()}>Continue to Wi-Fi setup</button></form>
@@ -174,8 +200,8 @@
     {/if}
   {:else}
     <button onclick={onclose}>Back to Warmpost</button>
-    <p>Scan the setup QR code supplied with your receiver while your phone is connected to the internet. It opens this account with the receiver already selected.</p>
-    <p>Keep the setup card with your receiver. Its link is needed to connect the receiver to your account.</p>
+    <p>Join your receiver’s Warmpost Wi-Fi network, then open <a href="http://192.168.4.1" target="_blank" rel="noreferrer">the receiver setup page</a>.</p>
+    <p>Choose your home Wi-Fi and printer. Keep the setup page open and use its Warmpost link to finish linking your receiver.</p>
     <details><summary>Already configured this receiver?</summary><p>Press and release RESET, then hold BOOT for 2 seconds during the first 5 seconds. Do not hold BOOT while pressing RESET.</p></details>
   {/if}
 </section>

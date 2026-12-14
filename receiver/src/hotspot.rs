@@ -304,6 +304,7 @@ struct Info<'a> {
     connected: bool,
     continue_url: String<384>,
     message: &'a str,
+    error: Option<&'a str>,
 }
 #[derive(Serialize)]
 struct Nearby {
@@ -355,11 +356,16 @@ async fn serve(
 ) {
     let mut message = "Choose your home Wi-Fi and printer.";
     let mut linked = false;
+    let mut connection_error = None;
     let mut last_poll = Instant::now();
+    let mut closing_at = None;
     if saved.pending.is_some() {
         message = "An unfinished setup was saved. Retry it, or leave setup to keep the previous configuration.";
     }
     loop {
+        if closing_at.is_some_and(|deadline| Instant::now() >= deadline) {
+            return;
+        }
         let mut rx = [0; 2048];
         let mut tx = [0; 2048];
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -467,15 +473,15 @@ async fn serve(
                     connected: linked,
                     continue_url: {
                         let mut url = String::new();
-                        if linked {
-                            if let Some(p) = &saved.pending {
-                                let _ =
-                                    write!(url, "https://{}/#receiver={}", p.config.host, p.code);
-                            }
-                        }
+                        let _ = write!(
+                            url,
+                            "https://{}/#receiver={}",
+                            SETUP_HOST, saved.setup_claim
+                        );
                         url
                     },
                     message,
+                    error: connection_error,
                 },
             )
             .await;
@@ -600,6 +606,7 @@ async fn serve(
                 }
             }
             if let Some(pending) = saved.pending.as_ref() {
+                connection_error = None;
                 json(&mut socket, &true).await;
                 drop(socket);
                 raw.fill(0);
@@ -614,13 +621,16 @@ async fn serve(
                             message = "Could not save setup. Retry the connection.";
                             continue;
                         }
-                        // The account tab already holds the receiver link. Closing
-                        // the AP lets the phone restore its normal connection.
-                        Timer::after_secs(8).await;
-                        return;
+                        // Serve the success state and return link before closing the
+                        // hotspot so the phone can restore its normal connection.
+                        message = "Connected to home Wi-Fi. Return to Warmpost to finish setup.";
+                        closing_at = Some(Instant::now() + Duration::from_secs(8));
+                        esp_println::println!("SETUP: registered; closing hotspot");
                     }
                     Err(reason) => {
+                        esp_println::println!("SETUP: connection failed: {}", reason);
                         message = reason;
+                        connection_error = Some(reason);
                     }
                 }
             } else {

@@ -31,6 +31,35 @@ An isolated browser test verified name → waiting → automatic claim → test 
 when a simulated receiver registers. Real phone reconnection remains a hardware
 acceptance check.
 
+## Setup recovery and scanning
+
+The account's setup screen links directly to `http://192.168.4.1` after joining
+receiver Wi-Fi; a setup card is not required by that screen. The local page caches
+its private Warmpost continuation link on first load and displays it only after
+Wi-Fi and registration succeed. Open that link after reconnecting the phone to
+the internet. An interrupted connection is not treated as successful setup.
+
+The local page scans automatically on first use. **Refresh networks and printers**
+is above the network selector and preserves the chosen network, manually entered
+SSID, password and printer identity, even if a new scan misses a previous choice.
+After successful registration, the page can show confirmation during the eight
+seconds before the hotspot closes. A failed connection keeps setup available;
+correct the password in the retained form, or use **Change details** after
+reopening setup, then connect again. Passwords are cleared from the form only
+after success.
+
+The account tab bounds pairing requests to 15 seconds and checks immediately
+when it regains connectivity, focus or visibility. An unregistered receiver now
+produces a visible recovery message rather than a silent response to **Check
+connection**. A disconnected phone is told to reconnect to home Wi-Fi.
+
+Verification: isolated browser checks cover initial scanning, refresh preservation,
+form submission, missing registration, offline recovery and automatic progression
+to the test-print screen. On 14 December 2026, the user reported completing the
+full setup flow with this receiver firmware and the existing deployed web app.
+The account-page changes still require deployment verification; the browser
+checks do not independently establish physical paper output.
+
 ## Previous protocol implementation notes
 
 # Receiver hotspot setup
