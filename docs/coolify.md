@@ -72,9 +72,9 @@ only if that reflects the server’s actual routing.
 
 ## Upgrade an existing email-account installation
 
-Schema 3 migrates automatically to schema 4 on startup. Back up the persistent data directory before deployment. This migration preserves accounts, sessions, device credentials, delivery evidence and invitation tokens. Permissions become person-level; a block on any live printer wins when permissions are combined. Unattempted deliveries covered by such a block are cancelled.
+The service migrates existing email-account schemas on startup. Back up the persistent data directory before deployment. Both `auth.sqlite` and `hosted.sqlite3` are required. Migrations preserve accounts, sessions, device credentials, delivery evidence and invitation tokens. Permissions are person-level; a block on any live printer wins when permissions are combined. Unattempted deliveries covered by such a block are cancelled.
 
-An account with exactly one enabled printer receives there automatically. Accounts with several enabled printers choose one under **Receive posts → My receiving printer**. Changing it affects only future posts. Do not reset the email-account data directory for this upgrade.
+An account with exactly one enabled printer receives there automatically. Accounts with several enabled printers choose one under **Settings → Receive posts → My receiving printer**. Changing it affects only future posts. Do not reset the email-account data directory for this upgrade.
 
 ## Move from Pocket ID: start fresh
 
@@ -90,7 +90,7 @@ printers, connections and queued jobs are not migrated.
    `WARMPOST_OIDC_CLIENT_SECRET` from Warmpost’s application variables.
 3. Deploy the Better Auth revision and verify the image healthcheck.
 4. Open Warmpost, enter an email, enter the received code and add your name.
-5. Add each printer and provision its new one-time device token over USB. Old
+5. Set up each printer in Settings using its receiver setup card, or use advanced USB provisioning when needed. Old
    printer credentials and invitation links belong to the previous installation
    and cannot be reused. See [receiver setup](../receiver/README.md).
 6. Create a fresh invitation and test it with a second email address. Signing in
