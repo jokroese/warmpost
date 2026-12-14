@@ -11,6 +11,7 @@ use warmpost_receiver::{
 use crate::{
     ota_flash,
     relay::{self, Relay},
+    stall::Recovery,
     storage::Storage,
 };
 
@@ -41,6 +42,9 @@ struct Status<'a> {
     attempted_sequence: Option<u32>,
     attempted_version: Option<&'a str>,
     outcome: Option<Phase>,
+    watchdog_event_id: Option<&'a str>,
+    last_reset_reason: Option<&'a str>,
+    last_progress_stage: Option<&'a str>,
 }
 
 pub struct Updater {
@@ -48,6 +52,7 @@ pub struct Updater {
     trial: bool,
     next_check: Instant,
     retry_secs: u64,
+    recovery: Option<Recovery>,
 }
 
 impl Updater {
@@ -57,6 +62,7 @@ impl Updater {
             trial: false,
             next_check: Instant::now(),
             retry_secs: FIRST_RETRY_SECS,
+            recovery: None,
         };
         let has_ota_layout = storage.ota_flash().is_some();
         if let Err(error) = updater.inspect_boot(storage) {
@@ -136,6 +142,10 @@ impl Updater {
 
     pub fn in_trial(&self) -> bool {
         self.trial
+    }
+
+    pub fn set_recovery(&mut self, recovery: Option<Recovery>) {
+        self.recovery = recovery;
     }
 
     pub async fn confirm(&mut self, relay: &Relay<'_>, storage: &mut Storage, deadline: Instant) {
@@ -328,8 +338,11 @@ impl Updater {
             attempted_sequence: identified.map(|attempt| attempt.sequence),
             attempted_version: identified.map(|attempt| attempt.version.as_str()),
             outcome,
+            watchdog_event_id: self.recovery.as_ref().map(|event| event.event_id.as_str()),
+            last_reset_reason: self.recovery.as_ref().map(|_| "watchdog"),
+            last_progress_stage: self.recovery.as_ref().map(|event| event.stage.as_str()),
         };
-        let mut buffer = [0; 256];
+        let mut buffer = [0; 384];
         if let Ok(len) = serde_json_core::to_slice(&body, &mut buffer)
             && let Err(error) = relay.firmware_status(&buffer[..len]).await
         {
