@@ -11,7 +11,7 @@ available to devices only by a separate activation command.
 
 The CI workflow builds an unsigned candidate, first-install files and the
 rollback-enabled bootloader. It keeps those files on the CI runner and does not
-publish them. For a local build, install the ESP Xtensa Rust toolchain and
+publish them. For a local build, install ESP Xtensa Rust toolchain 1.97.0.0 and
 espflash 4.5.0 as described in [receiver development](../receiver/README.md),
 plus ESP-IDF v5.3.1 for the bootloader project. Then run:
 

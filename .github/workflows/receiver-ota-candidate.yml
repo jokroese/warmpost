@@ -40,7 +40,8 @@ jobs:
       - name: Install Xtensa Rust toolchain and espflash
         run: |
           cargo install espup --locked
-          espup install --targets esp32s3
+          # Match the toolchain used for the signed hardware-validated images.
+          espup install --targets esp32s3 --toolchain-version 1.97.0.0
           cargo install espflash --version 4.5.0 --locked
 
       - name: Build unsigned candidate and first-install bundle
