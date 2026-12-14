@@ -3,6 +3,7 @@
   export let api: (path: string, init?: RequestInit) => Promise<Response>;
   export let accountId: string;
   export let claimCode = "";
+  export let testPrinter: { id: string; name: string; enabled: boolean } | null = null;
   export let onlinked: () => Promise<void>;
   export let onclaimed: () => void;
   export let onclose: () => void;
@@ -17,28 +18,36 @@
   let name = "My printer";
   let busy = false;
   let error = "";
+  let pollError = "";
   let notice = "";
   let jobState = "";
   let stopped = false;
   let refreshing = false;
   let heading: HTMLHeadingElement;
-  const storageKey = `warmpost.receiver-onboarding.${accountId}`;
+  const storageKey = `warmpost.receiver-onboarding.${accountId}${testPrinter ? `.test.${testPrinter.id}` : ""}`;
+  const headingId = testPrinter ? `printer-test-${testPrinter.id}` : "receiver-setup-title";
   function persist() { try { if (saved) localStorage.setItem(storageKey, JSON.stringify(saved)); else localStorage.removeItem(storageKey); } catch { /* The current tab still works. */ } }
   async function run(action: () => Promise<void>) { if (busy) return; busy = true; error = ""; try { await action(); } catch (failure) { error = failure instanceof Error ? failure.message : "Please try again."; } finally { busy = false; } }
   async function refresh() {
-    if (!saved || refreshing || stopped) return;
+    if (!saved || refreshing || stopped || document.hidden) return true;
     refreshing = true;
     try {
-      const printers: { id: string; last_contact: number | null }[] = await (await api("/printers")).json();
+      const printers: { id: string; last_contact: number | null }[] = await (await api("/printers", { signal: AbortSignal.timeout(15_000) })).json();
       const contact = printers.find(p => p.id === saved?.printer_id)?.last_contact;
-      online = Boolean(contact && Date.now() / 1000 - contact < 120);
+      // An idle receiver can hold an event stream for five minutes between contact updates.
+      online = Boolean(contact && Date.now() / 1000 - contact < 360);
       if (saved?.jobId) {
-        const jobs: { id: string; state: string; detail: string }[] = await (await api("/jobs")).json();
+        const jobs: { id: string; state: string; detail: string }[] = await (await api("/jobs", { signal: AbortSignal.timeout(15_000) })).json();
         const job = jobs.find(job => job.id === saved?.jobId);
         if (!stopped) { jobState = job?.state || "unknown"; jobDetail = job?.detail || ""; }
       }
+      pollError = "";
+      return true;
     }
-    catch { error = "Could not check the test print. Check your internet connection and try again."; }
+    catch {
+      pollError = "Could not check the test print. Check your internet connection and try again.";
+      return false;
+    }
     finally { refreshing = false; }
   }
   function rememberPrinter(printer: { id: string; name: string }) {
@@ -62,7 +71,7 @@
         await refresh();
       }
       checking = false;
-      if (waiting) void tryClaim();
+      if (waiting && !document.hidden) await tryClaim();
     } catch {
       error = "Could not check this receiver. Check your internet connection and try again.";
     } finally { lookupBusy = false; }
@@ -100,10 +109,16 @@
     try { sessionStorage.setItem("warmpost.receiver-start", JSON.stringify({ code: claimCode, name })); } catch {}
     await tryClaim();
   }
-  function reset() { saved = null; persist(); error = ""; notice = ""; jobState = ""; }
+  function prepareAnotherTest() {
+    if (!saved || (!saved.confirmed && !["failed", "cancelled", "expired"].includes(jobState))) return;
+    saved = { printer_id: saved.printer_id, name: saved.name };
+    jobState = "";
+    jobDetail = "";
+    persist();
+  }
   async function printTest() {
     await run(async () => {
-      if (!saved?.printer_id) return;
+      if (!saved?.printer_id || testPrinter?.enabled === false) return;
       if (!saved.previewId) {
         const worker = new Worker(new URL("./renderer.worker.ts", import.meta.url), { type: "module" });
         try {
@@ -126,21 +141,46 @@
   }
   onMount(() => {
     try { const value = JSON.parse(localStorage.getItem(storageKey) || "null"); if (value && /^[a-f0-9-]{36}$/.test(value.printer_id)) saved = value; } catch {}
+    if (testPrinter) rememberPrinter(testPrinter);
     try {
       const start = JSON.parse(sessionStorage.getItem("warmpost.receiver-start") || "null");
       if (claimCode && start?.code === claimCode) { name = start.name; waiting = true; }
     } catch {}
+    let polling = false;
+    let failures = 0;
+    let nextPollAt = 0;
+    async function poll() {
+      if (document.hidden || stopped || polling || busy || lookupBusy || refreshing || Date.now() < nextPollAt) return;
+      polling = true;
+      let ok = true;
+      try {
+        if (claimCode && checking) {
+          await checkExisting();
+          ok = !error;
+        } else if (claimCode && waiting) {
+          await tryClaim();
+          ok = navigator.onLine && !error;
+        } else if (saved && !saved.confirmed) {
+          ok = await refresh();
+        }
+      } finally {
+        failures = ok ? 0 : failures + 1;
+        nextPollAt = Date.now() + Math.min(60_000, 5_000 * (2 ** failures));
+        polling = false;
+      }
+    }
     const resume = () => {
-      if (document.hidden || !claimCode) return;
-      if (checking) void checkExisting();
-      else if (waiting) void tryClaim();
+      if (document.hidden) return;
+      failures = 0;
+      nextPollAt = 0;
+      void poll();
     };
     window.addEventListener("online", resume);
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
-    if (claimCode) void checkExisting();
-    if (claimCode) void tick().then(() => heading?.focus());
-    void refresh(); const timer = setInterval(() => { if (waiting && !checking) void tryClaim(); else if (!busy && !saved?.confirmed) void refresh(); }, 5000);
+    if (claimCode || testPrinter) void tick().then(() => heading?.focus());
+    void poll();
+    const timer = setInterval(poll, 5_000);
     return () => {
       stopped = true; clearInterval(timer);
       window.removeEventListener("online", resume);
@@ -149,9 +189,9 @@
     };
   });
 </script>
-<section aria-labelledby="receiver-setup-title">
-  <h2 id="receiver-setup-title" tabindex="-1" bind:this={heading}>{checking ? "Checking your receiver" : claimCode ? (waiting ? "Connect your receiver" : "Name your printer") : saved?.confirmed ? "Your printer is ready" : saved ? "Print a test" : "Set up a printer"}</h2>
-  {#if error}<p role="alert">{error}</p>{/if}
+<section aria-labelledby={headingId} class:test-printer={testPrinter}>
+  <h2 id={headingId} tabindex="-1" bind:this={heading}>{checking ? "Checking your receiver" : claimCode ? (waiting ? "Connect your receiver" : "Name your printer") : saved?.confirmed ? (testPrinter ? "Test print confirmed" : "Your printer is ready") : saved ? "Print a test" : "Set up a printer"}</h2>
+  {#if error || pollError}<p role="alert">{error || pollError}</p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if checking}
     {#if error}<button onclick={checkExisting}>Try again</button>{:else}<p role="status">Checking whether this receiver is already linked…</p>{/if}
@@ -171,14 +211,21 @@
     {/if}
   {:else if saved}
     {#if saved.confirmed}
-      <p>{saved.name} is ready to receive posts.</p>
-      <button onclick={onclose}>Start using Warmpost</button>
+      {#if testPrinter}
+        <p>The sample printed on {saved.name}.</p>
+        <button disabled={!testPrinter.enabled} onclick={prepareAnotherTest}>Prepare another test</button>
+        <button onclick={onclose}>Close test</button>
+      {:else}
+        <p>{saved.name} is ready to receive posts.</p>
+        <button onclick={onclose}>Start using Warmpost</button>
+      {/if}
     {:else}
-      <p><strong>{saved.name}</strong> is linked to your account.</p>
+      {#if testPrinter}<p>Send a sample post to <strong>{saved.name}</strong>.</p>
+      {:else}<p><strong>{saved.name}</strong> is linked to your account.</p>{/if}
       {#if !saved.jobId}
         <p>Switch on your printer and load paper, then send one test print.</p>
         <p role="status">{online ? "Your receiver is connected." : "Waiting for your receiver to connect. Keep it powered on."}</p>
-        <button disabled={busy} onclick={printTest}>{busy ? "Preparing test…" : "Send test print"}</button>
+        <button disabled={busy || testPrinter?.enabled === false} onclick={printTest}>{busy ? "Preparing test…" : "Send test print"}</button>
       {:else}
         <p role="status">
           {#if jobState === "queued"}{online ? "Your test is queued for the receiver." : "Your test is queued. Waiting for your receiver to connect."}
@@ -189,14 +236,17 @@
           {:else}Checking your test print…{/if}
         </p>
         {#if jobDetail}<p>{jobDetail}</p>{/if}
-        <button disabled={busy} onclick={() => { if (saved) { saved = { ...saved, confirmed: true }; persist(); } }}>Yes, it printed</button>
+        {#if ["failed", "cancelled", "expired"].includes(jobState)}
+          <button disabled={busy || testPrinter?.enabled === false} onclick={prepareAnotherTest}>Try a new test print</button>
+        {/if}
+        <button disabled={busy || (Boolean(testPrinter) && !["sent", "uncertain"].includes(jobState))} onclick={() => { if (saved) { saved = { ...saved, confirmed: true }; persist(); } }}>Yes, it printed</button>
         <details><summary>Nothing printed?</summary>
           <p>Keep the receiver powered on and connected to your home Wi-Fi. Check that the printer has paper and is close to the receiver.</p>
           <p>A queued test will print when the receiver connects. Leave it queued while checking the connection.</p>
           <button disabled={refreshing} onclick={refresh}>Check connection</button>
         </details>
       {/if}
-      <button disabled={busy} onclick={onclose}>Finish later</button>
+      <button disabled={busy} onclick={onclose}>{testPrinter ? "Close test" : "Finish later"}</button>
     {/if}
   {:else}
     <button onclick={onclose}>Back to Warmpost</button>
