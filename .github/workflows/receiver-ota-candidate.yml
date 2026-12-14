@@ -38,6 +38,8 @@ jobs:
           "$HOME/esp-idf/install.sh" esp32s3
 
       - name: Install Xtensa Rust toolchain and espflash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           cargo install espup --locked
           # Match the toolchain used for the signed hardware-validated images.
