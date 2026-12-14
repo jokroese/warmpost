@@ -9,6 +9,7 @@
   let jobDetail = "";
   let online = false;
   let waiting = false;
+  let checking = Boolean(claimCode);
   type Saved = { printer_id: string; name: string; testKey?: string; previewId?: string; jobId?: string; confirmed?: boolean };
   let saved: Saved | null = null;
   let name = "My printer";
@@ -38,6 +39,30 @@
     catch { error = "Could not check the test print. Check your internet connection and try again."; }
     finally { refreshing = false; }
   }
+  function rememberPrinter(printer: { id: string; name: string }) {
+    saved = saved?.printer_id === printer.id
+      ? { ...saved, name: printer.name }
+      : { printer_id: printer.id, name: printer.name };
+    persist();
+  }
+  async function checkExisting() {
+    checking = true;
+    error = "";
+    try {
+      const printer = await (await api("/receiver-pairings/lookup", { method: "POST", body: JSON.stringify({ claim: claimCode }) })).json();
+      if (printer) {
+        rememberPrinter(printer);
+        waiting = false;
+        onclaimed();
+        notice = printer.name + " is already linked to your account.";
+        await refresh();
+      }
+      checking = false;
+      if (waiting) void tryClaim();
+    } catch {
+      error = "Could not check this receiver. Check your internet connection and try again.";
+    }
+  }
   async function tryClaim() {
     if (!claimCode || busy || stopped || !navigator.onLine) return;
     await run(async () => {
@@ -49,7 +74,7 @@
         throw failure;
       }
       const printer = await response.json();
-      saved = { printer_id: printer.id, name: printer.name }; persist();
+      rememberPrinter(printer);
       waiting = false;
       try { sessionStorage.removeItem("warmpost.receiver-start"); } catch {}
       onclaimed(); await onlinked(); await refresh();
@@ -90,18 +115,21 @@
     try { const value = JSON.parse(localStorage.getItem(storageKey) || "null"); if (value && /^[a-f0-9-]{36}$/.test(value.printer_id)) saved = value; } catch {}
     try {
       const start = JSON.parse(sessionStorage.getItem("warmpost.receiver-start") || "null");
-      if (claimCode && start?.code === claimCode) { name = start.name; waiting = true; void tryClaim(); }
+      if (claimCode && start?.code === claimCode) { name = start.name; waiting = true; }
     } catch {}
+    if (claimCode) void checkExisting();
     if (claimCode) void tick().then(() => heading?.focus());
-    void refresh(); const timer = setInterval(() => { if (waiting) void tryClaim(); else if (!busy && !saved?.confirmed) void refresh(); }, 5000);
+    void refresh(); const timer = setInterval(() => { if (waiting && !checking) void tryClaim(); else if (!busy && !saved?.confirmed) void refresh(); }, 5000);
     return () => { stopped = true; clearInterval(timer); };
   });
 </script>
 <section aria-labelledby="receiver-setup-title">
-  <h2 id="receiver-setup-title" tabindex="-1" bind:this={heading}>{claimCode ? (waiting ? "Connect your receiver" : "Name your printer") : saved?.confirmed ? "Your printer is ready" : saved ? "Print a test" : "Set up a printer"}</h2>
+  <h2 id="receiver-setup-title" tabindex="-1" bind:this={heading}>{checking ? "Checking your receiver" : claimCode ? (waiting ? "Connect your receiver" : "Name your printer") : saved?.confirmed ? "Your printer is ready" : saved ? "Print a test" : "Set up a printer"}</h2>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
-  {#if claimCode}
+  {#if checking}
+    {#if error}<button onclick={checkExisting}>Try again</button>{:else}<p role="status">Checking whether this receiver is already linked…</p>{/if}
+  {:else if claimCode}
     {#if waiting}
       <ol>
         <li>Keep this tab open. Join the Warmpost Wi-Fi network shown on your receiver’s setup card.</li>

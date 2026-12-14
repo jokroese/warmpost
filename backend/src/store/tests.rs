@@ -1542,6 +1542,25 @@ fn receiver_initiates_pairing_without_creating_unowned_printers() {
         .claim_receiver_pairing(&owner.id, &claim, "Desk", NOW + 2)
         .unwrap();
     assert!(store.receiver_pairing_ready(&token, NOW + 2).unwrap());
+    let existing = store
+        .linked_receiver_pairing(&owner.id, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(existing.id, printer.id);
+    assert_eq!(existing.name, "Desk");
+    assert!(
+        store
+            .linked_receiver_pairing(&other.id, &claim)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .linked_receiver_pairing(&owner.id, &"f".repeat(64))
+            .unwrap()
+            .is_none()
+    );
+
     assert_eq!(
         store
             .claim_receiver_pairing(&owner.id, &claim, "Ignored retry name", NOW + 3)
