@@ -182,5 +182,7 @@ not describe recovery as verified until these checks pass on hardware.
 The build saves `firmware.elf` and `build.txt` beside the candidate image. Archive
 these with each signed release before building another candidate, so crash
 addresses can be decoded using the exact executable that was installed.
-The unexplained original fault remains tracked in issue #9 even if recovery
-passes; these tests establish recovery behaviour, not its root cause.
+The unexplained original fault remains tracked in
+[issue #9](https://github.com/jokroese/warmpost/issues/9) even if recovery passes.
+See the [hardware validation record](receiver-recovery-validation.md) for the
+measured results and the correction to the earlier ROM panic diagnosis.

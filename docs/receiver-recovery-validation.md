@@ -15,6 +15,14 @@ at `user_code_start` (`0x3fcedf14`). It is not the application's GPIO interrupt
 dispatcher. The later `LoadProhibited` dump contains nested ROM exception and
 UART printing frames, ending in the same ROM startup path.
 
+The ESP32-S3 loader embedded in the installed espflash 4.5.0 binary occupies
+`0x40378000..0x4037962c`, with entry `0x40378c94`. Both suspicious application
+addresses fall within this loader. Its instruction at `0x40378ed2` is a
+`callx8`, matching the later ROM delay/exception path; its bytes at
+`0x40378f4c` differ from the application's `rsr.prid`. The application ELF
+therefore cannot identify code executing there while the flasher loader is
+resident.
+
 [espflash 4.5.0's serial-monitor implementation](https://github.com/esp-rs/espflash/blob/v4.5.0/espflash/src/cli/mod.rs)
 calls `connect` before applying the monitor's `--no-reset` option. Its independent
 `--before` option defaults to `default-reset`, and the connection can enter the
@@ -61,8 +69,26 @@ The earlier invalidated monitoring session is `recovery-acceptance.log` there.
 - Release 6 activated while the exception handler remained halted.
 - Warmpost recorded one watchdog recovery; Printers displayed the retained
   warning alongside the successful release 5 report.
-- Panic recovery and the server-restart test: pending observation.
+- 11:14:56.237: `TG0WDT_SYS_RST`, 600.007 s after the illegal instruction.
+  No monitor reconnect or USB reset occurred.
+- 11:15:24: authenticated status reported the second retained recovery.
+- 11:15:29: release 6 download began automatically.
+- 11:16:14.631: ordinary 0.1.2 confirmed, 78.394 s after watchdog reset.
+- 11:16:45: server database verified release 6 succeeded, two retained watchdog
+  recoveries, and zero active print attempts.
+- 11:17:09: the Warmpost container restarted; the receiver logged
+  `EVENTS: Connect; retrying with a claim`. The public health endpoint briefly
+  returned 503, then recovered. Release 7 was activated after server recovery.
+- 11:21:24.817: release 7 download began on the receiver's normal polling
+  schedule, without a watchdog or USB reset after the server restart.
+- 11:22:09.329: release 7 confirmed. The installed version is ordinary 0.1.2,
+  built with only the `device` feature; neither fault-injection hook is enabled.
+- 11:22:40: server database verified release 7 succeeded and the retained
+  watchdog count remained two. There were no active print attempts.
 
 `mise run check` passed after the test changes. Both test variants and the
-ordinary Xtensa release build passed. The acceptance result remains pending
-until the hardware observations below are complete.
+ordinary Xtensa release build passed. The hardware acceptance tests passed:
+main-task stall to automatic update, application illegal-instruction exception
+to automatic update, and ordinary automatic update after a server restart.
+No USB intervention occurred during these acceptance intervals. The one reset
+used to recover the earlier monitoring mistake was before the intervals began.
