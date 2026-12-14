@@ -52,8 +52,10 @@ The target is the ESP32-S3 SuperMini with 4 MiB SPI flash and nominal 2 MiB
 PSRAM. On every boot the receiver logs the mapped PSRAM capacity before any
 network or print operation and reserves 75 KiB of it for the raster. The
 partition table reserves two 1.5 MiB application slots and a separate 16 KiB
-non-volatile storage partition. This build runs in the factory slot. The
-second slot is reserved for future use.
+non-volatile storage partition. The factory application starts in `ota_0`; OTA
+updates write the other slot and use ESP-IDF rollback metadata. See
+[receiver OTA updates](../docs/receiver-ota.md) for the candidate build,
+rollback-enabled bootloader, local signing and staged publication flow.
 
 ## Flash and provision over USB
 

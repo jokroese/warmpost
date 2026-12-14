@@ -1,0 +1,51 @@
+name: receiver OTA candidate
+
+on:
+  pull_request:
+    paths:
+      - "receiver/**"
+      - ".github/workflows/receiver-ota-candidate.yml"
+  push:
+    branches: [main]
+    paths:
+      - "receiver/**"
+      - ".github/workflows/receiver-ota-candidate.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-candidate:
+    runs-on: ubuntu-24.04
+    env:
+      WARMPOST_FIRMWARE_VERSION: candidate
+      WARMPOST_FIRMWARE_BUILD: ${{ github.sha }}
+      WARMPOST_FIRMWARE_PUBLIC_KEY: ${{ vars.WARMPOST_FIRMWARE_PUBLIC_KEY }}
+      ESPFLASH_SKIP_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build clang libclang-dev \
+            libudev-dev libusb-1.0-0-dev flex bison gperf ccache libffi-dev libssl-dev \
+            dfu-util python3 python3-pip python3-venv
+
+      - name: Install ESP-IDF v5.3.1
+        run: |
+          git clone --depth 1 --branch v5.3.1 https://github.com/espressif/esp-idf.git "$HOME/esp-idf"
+          "$HOME/esp-idf/install.sh" esp32s3
+
+      - name: Install Xtensa Rust toolchain and espflash
+        run: |
+          cargo install espup --locked
+          espup install --targets esp32s3
+          cargo install espflash --version 4.5.0 --locked
+
+      - name: Build unsigned candidate and first-install bundle
+        shell: bash
+        run: |
+          source "$HOME/export-esp.sh"
+          source "$HOME/esp-idf/export.sh"
+          bash receiver/tools/build-candidate.sh
