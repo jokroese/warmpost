@@ -675,17 +675,27 @@
     const selection = ++imageSelection;
     error = "";
     imageReading = false;
-    if (file.size > 5 * 1024 * 1024) {
-      error = "Choose an image up to 5 MB.";
-      return;
-    }
     imageReading = true;
     try {
+      const bitmap = await createImageBitmap(file);
+      let resized: Blob;
+      try {
+        const scale = Math.min(1, 384 / bitmap.width, 1600 / bitmap.height);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("This image could not be read.");
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        resized = await new Promise<Blob>((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("This image could not be read.")), "image/png"));
+      } finally {
+        bitmap.close();
+      }
       const result = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result as string);
         reader.onerror = () => reject(new Error("This image could not be read."));
-        reader.readAsDataURL(file);
+        reader.readAsDataURL(resized);
       });
       if (selection !== imageSelection) return;
       editContent();
@@ -1124,17 +1134,15 @@
           <label for="message">Text</label>
           <textarea id="message" rows="7" bind:value={text} oninput={editContent}></textarea>
           <label for="name">From</label>
-          <input id="name" maxlength="60" value={name} oninput={updateSignature} autocomplete="off" aria-describedby="name-help" />
-          <p class="field-help" id="name-help">Print names can use up to 60 characters.</p>
+          <input id="name" maxlength="60" value={name} oninput={updateSignature} autocomplete="off" />
           <div class="image-field">
             <input id="photo" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Post image" bind:this={imageInput} onchange={chooseImage} hidden />
-            <button type="button" onclick={() => imageInput?.click()} aria-describedby="image-help">{imageName ? "Replace image" : "Add image"}</button>
+            <button type="button" onclick={() => imageInput?.click()}>{imageName ? "Replace image" : "Add image"}</button>
             {#if imageName}
               <button type="button" onclick={removeImage}>Remove image</button>
               <span class="image-name">{imageName}</span>
             {/if}
             {#if imageReading}<span role="status">Reading image…</span>{/if}
-            <p class="field-help" id="image-help">JPEG, PNG or WebP, up to 5 MB.</p>
           </div>
 
           <fieldset class="audience">
@@ -1144,7 +1152,7 @@
               <p class="field-help">Everyone who has allowed you to send and has chosen a receiving printer.</p>
             {:else}
               {#each connections as person (person.id)}
-                <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={person.id} disabled={!person.available && !selectedRecipientIds.includes(person.id)} onchange={changeAudience} /> {person.name}{person.available ? "" : " — not ready to receive"}</label>
+                <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={person.id} disabled={!person.available && !selectedRecipientIds.includes(person.id)} onchange={changeAudience} /> {person.name}</label>
               {/each}
               {#each selectedRecipientIds.filter(id => !connections.some(person => person.id === id)) as id (id)}
                 <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={id} onchange={changeAudience} /> Unavailable connection (remove from selection)</label>
@@ -1177,8 +1185,7 @@
           {:else if previewError}
             <p role="alert">{previewError}</p>
             <button type="button" onclick={() => schedulePreview(screen, text, name, image)}>Retry preview</button>
-          {:else}
-            <p class="preview-placeholder">Write a note or add an image to see how it will print.</p>
+
           {/if}
         </section>
 
@@ -1186,11 +1193,10 @@
           {#if sendStatus}<p role="status">{sendStatus}</p>{/if}
           {#if sendError}<p role="alert">{sendError}</p>{/if}
           {#if needsMemoryConfirmation}
-            <p role="alert">This browser can’t save your submission. Leave this tab open until Warmpost confirms it.</p>
+            <p role="alert">Keep this tab open until sending is confirmed.</p>
           {:else if pendingSubmission && !sendStatus && !sendError}
             <p role="status">Submission unconfirmed. Retry to check the same post without sending it twice.</p>
-          {:else if !draftDurable}
-            <p role="status">This browser can’t save your draft. Keep this tab open to continue editing.</p>
+
           {/if}
           <button class="primary-button" type="button" disabled={busy || (!pendingSubmission && (!hasAudience || !rendered || imageReading))} onclick={send}>
             {sending ? "Submitting…" : needsMemoryConfirmation ? "Send anyway" : pendingSubmission ? "Retry submission" : "Send post"}
@@ -1198,8 +1204,6 @@
           {#if needsMemoryConfirmation}
             <button type="button" disabled={busy} onclick={returnToDraft}>Return to draft</button>
           {/if}
-          <p class="field-help">Undelivered posts expire after seven days.</p>
-          <a href={settingsHref} onclick={(event) => followPage(event, "settings", true)}>View print log</a>
         </div>
       </div>
     </div>
@@ -1240,9 +1244,8 @@
       </section>
     {/if}
 
-    <section class="settings-section" aria-labelledby="receiving-title">
-      <h2 id="receiving-title">Receive posts</h2>
-      <p>People send to you. Choose where new posts print. Changing this keeps your connections; posts already sent stay with their original printer.</p>
+    <section class="settings-section printers" aria-labelledby="printers-title">
+      <h2 id="printers-title">Existing printers</h2>
       {#if printersLoaded}
         <label for="receiving-printer">My receiving printer</label>
         <select id="receiving-printer" value={receivingPrinterId} disabled={busy} onchange={(event) => {
@@ -1259,12 +1262,7 @@
         </select>
         {#if !receivingPrinterId}<p>Choose or add a printer before people can send you posts. You can still connect with them now.</p>{/if}
       {/if}
-      {#if settingsVisited}<AccountSharing {api} />{/if}
-    </section>
 
-
-    <section class="settings-section printers" aria-labelledby="printers-title">
-      <h2 id="printers-title">Printers</h2>
       <details><summary>Advanced: manual receiver provisioning</summary>
       <form onsubmit={addPrinter}>
         <label for="new-printer">Printer name</label>
@@ -1380,6 +1378,11 @@
         <p role="status">Loading printers…</p>
       {/if}
     </section>
+    <section class="settings-section" aria-labelledby="receiving-title">
+      <h2 id="receiving-title">Receive posts</h2>
+      {#if settingsVisited}<AccountSharing {api} />{/if}
+    </section>
+
     <section class="settings-section" aria-labelledby="jobs-title">
       <h2 id="jobs-title" tabindex="-1" bind:this={jobsHeading}>Print log</h2>
       {#if jobsError}<p role="status">{jobsError}</p>{/if}
