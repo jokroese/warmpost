@@ -169,8 +169,8 @@ impl Store {
     ) -> Result<PrinterPolicy> {
         policy.validate()?;
         let windows = serde_json::to_string(&policy.windows).map_err(|_| ApiError::internal())?;
-        self.connect()?
-            .query_row(
+        self.write_as(account, |tx| {
+            tx.query_row(
                 "UPDATE printers SET timezone=?3, windows=?4, paused=?5,
                     per_sender_limit=?6, total_limit=?7
                  WHERE id=?1 AND owner_id=?2 AND deleted IS NULL RETURNING *",
@@ -187,5 +187,6 @@ impl Store {
             )
             .optional()?
             .ok_or_else(printer_missing)
+        })
     }
 }

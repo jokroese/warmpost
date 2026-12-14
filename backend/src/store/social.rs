@@ -183,7 +183,7 @@ impl Store {
         token_digest: &[u8; 32],
     ) -> Result<Printer> {
         let name = printer_name(name)?;
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let printer = tx.query_row(
                 "INSERT INTO printers (id, owner_id, name, token_digest) VALUES (?1,?2,?3,?4) RETURNING *",
                 params![Uuid::new_v4().to_string(), account, name, token_digest], Printer::read)?;
@@ -209,7 +209,7 @@ impl Store {
     }
 
     pub fn set_receiving(&self, account: &str, printer: Option<&str>) -> Result<Receiving> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             if let Some(printer) = printer {
                 require_owner(tx, account, printer)?;
                 tx.execute(
@@ -234,8 +234,8 @@ impl Store {
         enabled: Option<bool>,
     ) -> Result<Printer> {
         let name = name.map(printer_name).transpose()?;
-        self.connect()?
-            .query_row(
+        self.write_as(account, |tx| {
+            tx.query_row(
                 "UPDATE printers SET name=coalesce(?3,name), enabled=coalesce(?4,enabled)
                  WHERE id=?1 AND owner_id=?2 AND deleted IS NULL RETURNING *",
                 params![id, account, name, enabled],
@@ -243,6 +243,7 @@ impl Store {
             )
             .optional()?
             .ok_or_else(printer_missing)
+        })
     }
 
     pub fn rotate_printer(
@@ -252,7 +253,7 @@ impl Store {
         token_digest: &[u8; 32],
         now: i64,
     ) -> Result<Printer> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let printer = tx
                 .query_row(
                     "UPDATE printers SET token_digest=?3, last_contact=NULL,
@@ -277,7 +278,7 @@ impl Store {
     }
 
     pub fn delete_printer(&self, account: &str, id: &str, now: i64) -> Result<()> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             require_owner(tx, account, id)?;
             tx.execute(
                 "UPDATE printers SET deleted=?2, token_digest=NULL, enabled=0 WHERE id=?1",
@@ -308,7 +309,7 @@ impl Store {
     }
 
     pub fn create_invitation(&self, account: &str, now: i64) -> Result<CreatedInvitation> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let open: i64 = tx.query_row(
                 "SELECT count(*) FROM invitations
                  WHERE recipient_id=?1 AND expires>?2 AND accepted_by IS NULL AND cancelled IS NULL",
@@ -344,7 +345,7 @@ impl Store {
     }
 
     pub fn cancel_invitation(&self, account: &str, invite_id: &str, now: i64) -> Result<()> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let changed = tx.execute(
                 "UPDATE invitations SET cancelled=coalesce(cancelled,?3)
                  WHERE id=?1 AND recipient_id=?2 AND accepted_by IS NULL",
@@ -381,7 +382,7 @@ impl Store {
         clock: impl FnOnce() -> i64,
     ) -> Result<Recipient> {
         let digest = Sha256::digest(token);
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let now = clock();
             let (owner, expires, cancelled, accepted_by) = tx
                 .query_row(
@@ -459,7 +460,7 @@ impl Store {
         allowed: bool,
         now: i64,
     ) -> Result<Grant> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             let changed = tx.execute(
                 "UPDATE grants SET allowed=?3 WHERE recipient_id=?1 AND account_id=?2",
                 params![account, sender, allowed],

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
@@ -109,6 +109,17 @@ impl Auth {
             return Err(ApiError::forbidden("The request origin is not allowed."));
         }
         Ok(())
+    }
+
+    pub fn verify_internal_secret(&self, candidate: &[u8]) -> bool {
+        let Ok(candidate) = std::str::from_utf8(candidate) else {
+            return false;
+        };
+        let mut key = [0; 32];
+        if hex::decode_to_slice(candidate, &mut key).is_err() {
+            return false;
+        }
+        bool::from(self.key.ct_eq(&key))
     }
 
     pub fn device_token<'a>(&self, headers: &'a HeaderMap) -> Result<&'a str> {
@@ -248,6 +259,17 @@ pub struct RateLimit {
     count: usize,
 }
 
+struct KeyedWindow {
+    recent: VecDeque<Instant>,
+    last_seen: Instant,
+}
+
+pub struct KeyedRateLimit {
+    windows: Mutex<HashMap<String, KeyedWindow>>,
+    count: usize,
+    max_keys: usize,
+}
+
 impl RateLimit {
     pub fn per_minute(count: usize) -> Self {
         Self {
@@ -270,5 +292,80 @@ impl RateLimit {
         }
         recent.push_back(now);
         Ok(())
+    }
+}
+
+impl KeyedRateLimit {
+    pub fn per_minute(count: usize, max_keys: usize) -> Self {
+        Self {
+            windows: Mutex::new(HashMap::with_capacity(max_keys)),
+            count,
+            max_keys: max_keys.max(1),
+        }
+    }
+
+    pub fn check(&self, key: &str, message: &'static str) -> Result<()> {
+        let now = Instant::now();
+        let mut windows = self.windows.lock().expect("keyed rate limiter lock");
+        if let Some(window) = windows.get_mut(key) {
+            while window
+                .recent
+                .front()
+                .is_some_and(|time| now.duration_since(*time) >= Duration::from_secs(60))
+            {
+                window.recent.pop_front();
+            }
+            window.last_seen = now;
+            if window.recent.len() >= self.count {
+                return Err(ApiError::limited(message));
+            }
+            window.recent.push_back(now);
+            return Ok(());
+        }
+
+        if windows.len() >= self.max_keys {
+            if let Some(oldest) = windows
+                .iter()
+                .min_by_key(|(_, window)| window.last_seen)
+                .map(|(key, _)| key.clone())
+            {
+                windows.remove(&oldest);
+            }
+        }
+        let mut recent = VecDeque::with_capacity(self.count);
+        recent.push_back(now);
+        windows.insert(
+            key.to_owned(),
+            KeyedWindow {
+                recent,
+                last_seen: now,
+            },
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod keyed_rate_limit_tests {
+    use super::KeyedRateLimit;
+
+    #[test]
+    fn rate_limits_each_key_independently() {
+        let limit = KeyedRateLimit::per_minute(1, 4);
+
+        assert!(limit.check("198.51.100.1", "limited").is_ok());
+        assert!(limit.check("198.51.100.1", "limited").is_err());
+        assert!(limit.check("198.51.100.2", "limited").is_ok());
+    }
+
+    #[test]
+    fn bounds_keyed_state() {
+        let limit = KeyedRateLimit::per_minute(10, 3);
+
+        for index in 0..20 {
+            limit.check(&format!("account-{index}"), "limited").unwrap();
+        }
+
+        assert_eq!(limit.windows.lock().unwrap().len(), 3);
     }
 }

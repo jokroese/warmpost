@@ -1642,3 +1642,439 @@ fn pairing_link_expiry_and_competing_accounts_are_atomic() {
         1
     );
 }
+
+#[test]
+fn account_deletion_erases_content_revokes_access_and_preserves_other_deliveries() {
+    let db = Database::new();
+    let store = db.store();
+    let erased = account(&store, "Erased person");
+    let sender = account(&store, "Sender");
+    let other = account(&store, "Other recipient");
+    let erased_printer = printer(&store, &erased, "Erased printer");
+    let sender_printer = printer(&store, &sender, "Sender printer");
+    let other_printer = printer(&store, &other, "Other printer");
+    connect(&store, &erased, &erased_printer, &sender);
+    connect(&store, &sender, &sender_printer, &erased);
+    connect(&store, &other, &other_printer, &sender);
+    let invitation = store.create_invitation(&erased.id, NOW).unwrap();
+    let setup = store
+        .create_receiver_setup(&erased.id, "Erased setup", NOW)
+        .unwrap();
+    let pair_token = "a".repeat(64);
+    let pair_claim = "b".repeat(64);
+    store
+        .register_receiver_pairing(&pair_token, &pair_claim, NOW)
+        .unwrap();
+    store
+        .claim_receiver_pairing(&erased.id, &pair_claim, "Erased pairing", NOW)
+        .unwrap();
+
+    let pending_preview = store.create_preview(&erased.id, raster(), NOW).unwrap();
+    let attempted = send(&store, &erased, &sender_printer, "erased-attempt");
+    let queued = send(&store, &erased, &sender_printer, "erased-queue");
+    let sender_device = store.device_printer("Sender printer", NOW).unwrap();
+    let erased_device = store.device_printer("Erased printer", NOW).unwrap();
+    assert_eq!(
+        store.claim(&sender_device, NOW).unwrap().unwrap().id,
+        attempted
+    );
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &attempted,
+                DIGEST,
+                ReportState::Received,
+                NOW
+            )
+            .unwrap(),
+        ReportOutcome::Accepted
+    );
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &attempted,
+                DIGEST,
+                ReportState::Attempting,
+                NOW
+            )
+            .unwrap(),
+        ReportOutcome::Authorised
+    );
+
+    let sender_preview = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    let recipients = [erased.id.clone(), other.id.clone()];
+    let send_to_both = |store: &Store| {
+        store
+            .submit(
+                &sender.id,
+                &sender_preview,
+                &recipients,
+                &[],
+                false,
+                "fanout",
+                NOW,
+            )
+            .unwrap()
+    };
+    let original = send_to_both(&store);
+    let incoming = original
+        .deliveries
+        .iter()
+        .find(|job| job.printer_id == erased_printer.id)
+        .unwrap();
+    let surviving = original
+        .deliveries
+        .iter()
+        .find(|job| job.printer_id == other_printer.id)
+        .unwrap();
+    assert_eq!(
+        store.claim(&erased_device, NOW).unwrap().unwrap().id,
+        incoming.id
+    );
+    assert_eq!(
+        store
+            .report(
+                &erased_device,
+                &incoming.id,
+                DIGEST,
+                ReportState::Received,
+                NOW
+            )
+            .unwrap(),
+        ReportOutcome::Accepted
+    );
+
+    store
+        .delete_identity("https://identity.example", &erased.name, NOW + 1)
+        .unwrap();
+    drop(store);
+    let store = db.store();
+
+    let jobs = store.recent(&sender.id, NOW + 2).unwrap();
+    let cancelled = jobs.iter().find(|job| job.id == incoming.id).unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(cancelled.recipient_name, "Deleted account");
+    assert_eq!(cancelled.printer_name, "Deleted printer");
+    let uncertain = jobs.iter().find(|job| job.id == attempted).unwrap();
+    assert_eq!(uncertain.state, "uncertain");
+    assert_eq!(uncertain.author_name, "Deleted account");
+    assert!(uncertain.can_resolve);
+    let retry = send_to_both(&store);
+    let redacted = retry
+        .deliveries
+        .iter()
+        .find(|job| job.id == incoming.id)
+        .unwrap();
+    assert_eq!(redacted.recipient_name, "Deleted account");
+    assert_eq!(redacted.printer_name, "Deleted printer");
+    let unchanged = retry
+        .deliveries
+        .iter()
+        .find(|job| job.id == surviving.id)
+        .unwrap();
+    assert_eq!(unchanged.recipient_name, other.name);
+    assert_eq!(unchanged.printer_name, other_printer.name);
+    assert_eq!(unchanged.state, surviving.state);
+    assert!(
+        store
+            .raster(&sender.id, &original.post_id, NOW + 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .raster(&erased.id, &pending_preview, NOW + 2)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .delivery_state(&sender_device, &queued, DIGEST, NOW + 2)
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &queued,
+                DIGEST,
+                ReportState::Attempting,
+                NOW + 2
+            )
+            .unwrap(),
+        ReportOutcome::Cancelled
+    );
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &attempted,
+                DIGEST,
+                ReportState::Uncertain,
+                NOW + 2
+            )
+            .unwrap(),
+        ReportOutcome::Accepted
+    );
+    assert!(store.claim(&sender_device, NOW + 2).unwrap().is_none());
+    let other_device = store.device_printer("Other printer", NOW + 2).unwrap();
+    assert_eq!(
+        store.claim(&other_device, NOW + 2).unwrap().unwrap().id,
+        surviving.id
+    );
+    assert!(store.claim(&erased_device, NOW + 2).is_err());
+    assert!(store.device_printer("Erased printer", NOW + 2).is_err());
+    assert!(store.device_printer(&pair_token, NOW + 2).is_err());
+    assert!(store.receiver_pairing_ready(&pair_token, NOW + 2).is_err());
+    assert!(
+        store
+            .redeem_receiver_setup(&setup.code, &"c".repeat(64), NOW + 2)
+            .is_err()
+    );
+    assert!(
+        store
+            .inspect_invitation(&invitation.token, NOW + 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.receiving(&erased.id).unwrap().printer_id.is_none());
+    assert!(store.grants(&sender.id).unwrap().is_empty());
+    assert_eq!(store.connections(&sender.id).unwrap()[0].id, other.id);
+
+    let connection = store.connect().unwrap();
+    let remaining_authored_content: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM posts WHERE author_id=?1 AND (
+                    raster IS NOT NULL OR sha256<>'' OR height<>0
+                    OR submission IS NOT NULL OR request_digest<>zeroblob(32)
+                )
+             )",
+            [&erased.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!remaining_authored_content);
+    let evidence: (String, String, i64) = connection
+        .query_row(
+            "SELECT issuer, subject, deleted FROM accounts WHERE id=?1",
+            [&erased.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(evidence, (String::new(), erased.id.clone(), NOW + 1));
+    assert_eq!(
+        store
+            .upsert_identity(
+                "https://identity.example",
+                &erased.name,
+                "Changed display name"
+            )
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        store
+            .create_preview(&erased.id, raster(), NOW + 2)
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        store
+            .create_receiver_setup(&erased.id, "New setup", NOW + 2)
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn identity_without_a_warmpost_account_stays_deleted_across_retries() {
+    let db = Database::new();
+    let store = db.store();
+    store.delete_identity("issuer", "subject", NOW).unwrap();
+    drop(store);
+    let store = db.store();
+    store.delete_identity("issuer", "subject", NOW + 1).unwrap();
+    assert_eq!(
+        store
+            .upsert_identity("issuer", "subject", "First sign-in")
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        store
+            .upsert_identity("other-issuer", "subject", "First sign-in")
+            .is_ok()
+    );
+    assert_eq!(
+        store
+            .connect()
+            .unwrap()
+            .query_row("SELECT deleted FROM deleted_identities", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        NOW
+    );
+}
+
+#[test]
+fn expired_deletion_history_closes_receiver_journals_and_preserves_other_receipts() {
+    let db = Database::new();
+    let store = db.store();
+    let erased = account(&store, "Erased person");
+    let sender = account(&store, "Sender");
+    let other = account(&store, "Other recipient");
+    let erased_printer = printer(&store, &erased, "Erased printer");
+    let sender_printer = printer(&store, &sender, "Sender printer");
+    let other_printer = printer(&store, &other, "Other printer");
+    connect(&store, &sender, &sender_printer, &erased);
+    connect(&store, &erased, &erased_printer, &sender);
+    connect(&store, &other, &other_printer, &sender);
+
+    let old_delivery = send(&store, &erased, &sender_printer, "old-delivery");
+    let only_erased_destination = send(&store, &sender, &erased_printer, "only-erased");
+    let sender_device = store.device_printer("Sender printer", NOW).unwrap();
+    assert_eq!(
+        store.claim(&sender_device, NOW).unwrap().unwrap().id,
+        old_delivery
+    );
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &old_delivery,
+                DIGEST,
+                ReportState::Received,
+                NOW
+            )
+            .unwrap(),
+        ReportOutcome::Accepted
+    );
+
+    let preview = store.create_preview(&sender.id, raster(), NOW).unwrap();
+    let recipients = [erased.id.clone(), other.id.clone()];
+    let repeat = |now| {
+        store
+            .submit(
+                &sender.id,
+                &preview,
+                &recipients,
+                &[],
+                false,
+                "two-recipients",
+                now,
+            )
+            .unwrap()
+    };
+    let receipt = repeat(NOW);
+    assert_eq!(receipt.deliveries.len(), 2);
+    let retained_delivery = receipt
+        .deliveries
+        .iter()
+        .find(|delivery| delivery.printer_id == other_printer.id)
+        .unwrap();
+
+    let deleted = NOW + DAY;
+    let cutoff = deleted + super::account::DELETED_HISTORY_LIFETIME;
+    store
+        .delete_identity("https://identity.example", &erased.name, deleted)
+        .unwrap();
+    store.cleanup(cutoff - 1).unwrap();
+    assert_eq!(repeat(cutoff - 1).deliveries.len(), 2);
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &old_delivery,
+                DIGEST,
+                ReportState::Attempting,
+                cutoff - 1
+            )
+            .unwrap(),
+        ReportOutcome::Cancelled
+    );
+    let recent_preview = store
+        .create_preview(&sender.id, raster(), cutoff - 1)
+        .unwrap();
+    let send_recent = || {
+        store
+            .submit(
+                &sender.id,
+                &recent_preview,
+                &[other.id.clone()],
+                &[],
+                false,
+                "recent",
+                cutoff,
+            )
+            .unwrap()
+    };
+    let recent_receipt = send_recent();
+
+    store.cleanup(cutoff).unwrap();
+    store.cleanup(cutoff + 1).unwrap();
+    assert_eq!(
+        store
+            .report(
+                &sender_device,
+                &old_delivery,
+                DIGEST,
+                ReportState::Attempting,
+                cutoff
+            )
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // The device status route returns “unrelated” for this result so a
+    // receiver with the old journal record can close it and move on.
+    assert_eq!(
+        store
+            .delivery_state(&sender_device, &old_delivery, DIGEST, cutoff)
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let receipt = repeat(cutoff);
+    assert_eq!(receipt.deliveries.len(), 1);
+    assert_eq!(receipt.deliveries[0].id, retained_delivery.id);
+    assert_eq!(receipt.deliveries[0].state, retained_delivery.state);
+    assert_eq!(
+        send_recent().deliveries[0].id,
+        recent_receipt.deliveries[0].id
+    );
+    assert!(
+        store
+            .raster(&sender.id, &recent_receipt.post_id, cutoff)
+            .unwrap()
+            .is_some()
+    );
+
+    let connection = store.connect().unwrap();
+    let retained = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM printers WHERE id=?2)
+                 OR EXISTS(SELECT 1 FROM posts WHERE author_id=?1 OR idempotency_key='only-erased')
+                 OR EXISTS(SELECT 1 FROM deliveries WHERE id=?3)",
+            params![erased.id, erased_printer.id, only_erased_destination],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(!retained);
+    assert_eq!(
+        store
+            .upsert_identity("https://identity.example", &erased.name, "Still deleted")
+            .unwrap_err()
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}

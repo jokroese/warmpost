@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Store, invalid, read_raster};
+use super::{Store, account::purge_deleted_history, invalid, read_raster};
 use crate::{ApiError, Result, render::Raster};
 
 pub(super) const DELIVERY_LIFETIME: i64 = 7 * 24 * 3600;
@@ -181,13 +181,12 @@ impl Store {
                                   AND d.state IN ('queued', 'received', 'attempting'))",
                 [now - DELIVERY_LIFETIME],
             )?;
-            // Keep identities, digests and outcomes for receiver recovery and idempotent retries.
-            Ok(())
+            purge_deleted_history(tx, now)
         })
     }
 
     pub fn create_preview(&self, account: &str, raster: Raster, now: i64) -> Result<String> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             delete_old_previews(tx, now)?;
             let drafts: i64 = tx.query_row(
                 "SELECT count(*) FROM previews WHERE author_id=?1",
@@ -255,7 +254,7 @@ impl Store {
             serde_json::to_vec(&(preview_id, all, &printer_ids))
                 .map_err(|_| ApiError::internal())?,
         );
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             if let Some((original_digest, submission)) = tx
                 .query_row(
                     "SELECT request_digest, submission FROM posts
@@ -332,7 +331,7 @@ impl Store {
     }
 
     pub fn recent(&self, account: &str, now: i64) -> Result<Vec<Job>> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             expire_queue(tx, now)?;
             let mut problems = tx.prepare(
                 "SELECT * FROM jobs WHERE owner_id=?1 AND state='uncertain' AND resolved=0
@@ -356,7 +355,7 @@ impl Store {
     }
 
     pub fn cancel(&self, account: &str, id: &str, now: i64) -> Result<bool> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             expire_queue(tx, now)?;
             tx.execute(
                 "UPDATE deliveries SET state='cancelled', finished=?2, claimed=0
@@ -375,7 +374,7 @@ impl Store {
     }
 
     pub fn resolve(&self, account: &str, id: &str) -> Result<Job> {
-        self.write(|tx| {
+        self.write_as(account, |tx| {
             tx.execute(
                 "UPDATE deliveries SET resolved=1 WHERE id=?1 AND state='uncertain'
                    AND EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND owner_id=?2)",
