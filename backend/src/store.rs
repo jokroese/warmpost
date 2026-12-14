@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::{ApiError, Result, render::Raster};
 
 mod delivery;
+mod firmware;
 mod pairing;
 mod policy;
 mod posts;
@@ -15,6 +16,7 @@ mod setup;
 mod social;
 
 pub use delivery::{ReportOutcome, ReportState};
+pub use firmware::{FirmwareStatus, StagedRelease};
 pub use policy::PrinterPolicy;
 pub use posts::{Job, Submission};
 pub use setup::{CreatedReceiverSetup, ReceiverSetup};
@@ -25,7 +27,7 @@ pub use social::{
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone)]
 pub struct Store {
@@ -44,33 +46,16 @@ impl Store {
         let mut connection = store.connect()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match version {
+        let version = match version {
             0 if !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*')",
                 [],
                 |row| row.get::<_, bool>(0),
             )? => {
                 tx.execute_batch(include_str!("store/schema.sql"))?;
-                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
-                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                4
             }
-            3 => {
-                tx.execute_batch(include_str!("store/migrate_v4.sql"))?;
-                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
-                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            4 => {
-                tx.execute_batch(include_str!("store/migrate_v5.sql"))?;
-                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            5 => {
-                tx.execute_batch(include_str!("store/migrate_v6.sql"))?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            SCHEMA_VERSION => (),
+            3..=SCHEMA_VERSION => version,
             0..SCHEMA_VERSION => {
                 return Err(ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -83,6 +68,19 @@ impl Store {
                     "This database needs a newer version of Warmpost.",
                 ));
             }
+        };
+        for (target, migration) in [
+            (4, include_str!("store/migrate_v4.sql")),
+            (5, include_str!("store/migrate_v5.sql")),
+            (6, include_str!("store/migrate_v6.sql")),
+            (7, include_str!("store/migrate_v7.sql")),
+        ] {
+            if version < target {
+                tx.execute_batch(migration)?;
+            }
+        }
+        if version < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
         connection.pragma_update(None, "journal_mode", "WAL")?;

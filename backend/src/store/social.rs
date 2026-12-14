@@ -4,7 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Store, invalid};
+use super::{Store, firmware::ReportedFirmware, invalid};
 use crate::{ApiError, Result};
 
 const INVITATION_LIFETIME: i64 = 7 * 24 * 3600;
@@ -15,6 +15,7 @@ pub struct Printer {
     pub name: String,
     pub enabled: bool,
     pub last_contact: Option<i64>,
+    pub firmware: Option<ReportedFirmware>,
 }
 
 impl Printer {
@@ -24,6 +25,7 @@ impl Printer {
             name: row.get("name")?,
             enabled: row.get("enabled")?,
             last_contact: row.get("last_contact")?,
+            firmware: ReportedFirmware::read(row)?,
         })
     }
 }
@@ -253,7 +255,9 @@ impl Store {
         self.write(|tx| {
             let printer = tx
                 .query_row(
-                    "UPDATE printers SET token_digest=?3, last_contact=NULL
+                    "UPDATE printers SET token_digest=?3, last_contact=NULL,
+                        firmware_installed_version=NULL, firmware_attempted_version=NULL,
+                        firmware_attempted_sequence=NULL, firmware_outcome=NULL, firmware_reported_at=NULL
                      WHERE id=?1 AND owner_id=?2 AND deleted IS NULL RETURNING *",
                     params![id, account, token_digest],
                     Printer::read,

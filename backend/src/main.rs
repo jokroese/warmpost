@@ -1,4 +1,5 @@
 mod auth;
+mod firmware;
 mod store;
 
 use std::{
@@ -110,16 +111,18 @@ impl IntoResponse for ApiError {
 struct App {
     store: Store,
     auth: Auth,
+    firmware: Option<firmware::Hosting>,
     render_rate: RateLimit,
     pairing_rate: RateLimit,
     render_slots: Arc<Semaphore>,
 }
 
 impl App {
-    fn new(store: Store, auth: Auth) -> Self {
+    fn new(store: Store, auth: Auth, firmware: Option<firmware::Hosting>) -> Self {
         Self {
             store,
             auth,
+            firmware,
             render_rate: RateLimit::per_minute(600),
             pairing_rate: RateLimit::per_minute(120),
             render_slots: Arc::new(Semaphore::new(2)),
@@ -246,6 +249,7 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
         .route("/api/device/events", get(device_events))
         .route("/api/device/jobs/{id}/report", post(report))
         .route("/api/device/jobs/{id}/status", post(delivery_status))
+        .merge(firmware::routes())
         .route_service("/", ServeFile::new(static_dir.join("index.html")))
         .nest_service("/assets", ServeDir::new(static_dir.join("assets")))
         .layer(middleware::from_fn(response_headers))
@@ -253,7 +257,9 @@ fn router(app: Arc<App>, static_dir: PathBuf) -> Router {
 }
 
 async fn response_headers(request: Request, next: Next) -> Response {
-    let static_asset = request.uri().path().starts_with("/assets/");
+    let path = request.uri().path();
+    let static_asset = path.starts_with("/assets/");
+    let firmware_artifact = path.starts_with("/api/device/firmware/");
     let mut response = next.run(request).await;
     let cache_asset = static_asset && response.status().is_success();
     let headers = response.headers_mut();
@@ -262,6 +268,8 @@ async fn response_headers(request: Request, next: Next) -> Response {
             "cache-control",
             if cache_asset {
                 "public, max-age=31536000, immutable"
+            } else if firmware_artifact {
+                "no-store, no-transform"
             } else {
                 "no-store"
             },
@@ -981,6 +989,7 @@ async fn main() -> anyhow::Result<()> {
         .context("could not create the private inbox data directory")?;
     let store = Store::open(data_dir.join("hosted.sqlite3"))?;
     store.cleanup(now())?;
+    let firmware = firmware::Hosting::from_environment(&data_dir)?;
 
     let cleanup_store = store.clone();
     tokio::spawn(async move {
@@ -1005,7 +1014,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("Warmpost listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        router(Arc::new(App::new(store, auth)), static_dir),
+        router(Arc::new(App::new(store, auth, firmware)), static_dir),
     )
     .with_graceful_shutdown(shutdown())
     .await?;
@@ -1080,12 +1089,16 @@ struct RedeemReceiverSetup {
 async fn redeem_receiver_setup(
     State(app): State<Arc<App>>,
     request: Request,
-) -> Result<Json<store::Printer>> {
+) -> Result<impl IntoResponse> {
     check_device_protocol(request.headers())?;
     let RedeemReceiverSetup { code, token } = read_json(request, SMALL_BODY).await?;
-    Ok(Json(
-        blocking(move || app.store.redeem_receiver_setup(&code, &token, now())).await?,
-    ))
+    let printer = blocking(move || app.store.redeem_receiver_setup(&code, &token, now())).await?;
+    Ok(Json(serde_json::json!({
+        "id": printer.id,
+        "name": printer.name,
+        "enabled": printer.enabled,
+        "last_contact": printer.last_contact,
+    })))
 }
 
 #[derive(Deserialize)]
