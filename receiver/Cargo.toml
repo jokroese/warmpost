@@ -18,6 +18,8 @@ required-features = ["host-cli"]
 [features]
 ble-lifecycle-test = ["device"]
 ota-trial-fail-test = ["device"]
+watchdog-recovery-test = ["device"]
+panic-recovery-test = ["device"]
 host-cli = ["dep:libc", "dep:serde_json"]
 device = [
     "dep:embassy-sync", "dep:embassy-executor", "dep:embassy-futures", "dep:embassy-net",

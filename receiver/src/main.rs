@@ -264,6 +264,24 @@ async fn main(spawner: Spawner) {
     }
     updater.report(&relay, &storage).await;
     println!("READY: verified HTTPS required for {}", config.host);
+    // Test builds stop only after trial confirmation. A watchdog reboot skips
+    // injection so the same image can reconnect and fetch its replacement.
+    #[cfg(any(feature = "watchdog-recovery-test", feature = "panic-recovery-test"))]
+    if watchdog_stage.is_none() {
+        watchdog.feed();
+        stall::mark(Stage::IdleWait);
+        #[cfg(feature = "panic-recovery-test")]
+        {
+            println!("RECOVERY TEST: IllegalInstruction; watchdog in {NORMAL_WATCHDOG_SECONDS}s");
+            // Deliberately enter the real CPU exception handler, including its
+            // interrupt masking and halt behaviour, rather than simulating it.
+            unsafe { core::arch::asm!("ill", options(noreturn)) };
+        }
+        #[cfg(not(feature = "panic-recovery-test"))]
+        println!("RECOVERY TEST: main task stalled; watchdog in {NORMAL_WATCHDOG_SECONDS}s");
+        #[cfg(not(feature = "panic-recovery-test"))]
+        core::future::pending::<()>().await;
+    }
     #[cfg(feature = "ble-lifecycle-test")]
     {
         for cycle in 1..=8 {

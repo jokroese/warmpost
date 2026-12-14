@@ -149,3 +149,27 @@ firmware reports. This makes a recovered stall visible for investigation.
 RTC RAM does not survive power removal: if power is cut before the receiver
 can report the event, its stage may be lost. The server's record is durable
 once the report is accepted.
+
+## Recovery acceptance test
+
+Run this on the pre-release board with no active print. Build a version containing
+`-test` with `WARMPOST_RECOVERY_TEST=stall` or `WARMPOST_RECOVERY_TEST=panic`.
+The first stops the main task; the second executes an illegal instruction through
+the actual exception handler. Both inject only after trial confirmation and use
+the normal ten-minute watchdog. A watchdog reboot skips injection and resumes
+normal operation. A power or software reset rearms the test.
+
+Publish the stall test, observe confirmation and injection, then activate the
+panic test while the board is stalled. Verify a hardware watchdog reset,
+authenticated contact, a retained warning, and automatic installation of the
+panic test. While that test is halted, activate an ordinary build and verify
+the same recovery and installation. Neither transition may require a USB reset.
+Repeat an ordinary update across a server restart or connection interruption.
+Record release sequences, image hashes, serial logs and observed timings; do
+not describe recovery as verified until these checks pass on hardware.
+
+The build saves `firmware.elf` and `build.txt` beside the candidate image. Archive
+these with each signed release before building another candidate, so crash
+addresses can be decoded using the exact executable that was installed.
+The unexplained original fault remains tracked in issue #9 even if recovery
+passes; these tests establish recovery behaviour, not its root cause.
