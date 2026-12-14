@@ -119,9 +119,15 @@ impl Store {
                  watchdog_reset_count=watchdog_reset_count + CASE
                     WHEN ?7 IS NOT NULL AND watchdog_event_id IS NOT ?7 THEN 1 ELSE 0 END,
                  watchdog_event_id=coalesce(?7, watchdog_event_id),
-                 watchdog_reset_reason=CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE watchdog_reset_reason END,
-                 watchdog_progress_stage=CASE WHEN ?7 IS NOT NULL THEN ?9 ELSE watchdog_progress_stage END,
-                 watchdog_reported_at=CASE WHEN ?7 IS NOT NULL THEN ?6 ELSE watchdog_reported_at END
+                 watchdog_reset_reason=CASE
+                    WHEN ?7 IS NOT NULL AND watchdog_event_id IS NOT ?7 THEN ?8
+                    ELSE watchdog_reset_reason END,
+                 watchdog_progress_stage=CASE
+                    WHEN ?7 IS NOT NULL AND watchdog_event_id IS NOT ?7 THEN ?9
+                    ELSE watchdog_progress_stage END,
+                 watchdog_reported_at=CASE
+                    WHEN ?7 IS NOT NULL AND watchdog_event_id IS NOT ?7 THEN ?6
+                    ELSE watchdog_reported_at END
                  WHERE id=?1",
                 params![
                     device.id,
