@@ -1,3 +1,5 @@
+mod firmware_ota;
+
 use futures_util::StreamExt;
 use std::{
     collections::HashMap,
@@ -85,6 +87,10 @@ impl TestDir {
     }
 
     async fn router(&self) -> Router {
+        self.router_with_firmware(None).await
+    }
+
+    async fn router_with_firmware(&self, firmware: Option<firmware::Hosting>) -> Router {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_url = format!("http://{}", listener.local_addr().unwrap());
         let upstream = Router::new()
@@ -96,6 +102,7 @@ impl TestDir {
             Arc::new(App::new(
                 self.store(),
                 Auth::new(ORIGIN, SECRET, &provider_url).unwrap(),
+                firmware,
             )),
             self.path.clone(),
         )

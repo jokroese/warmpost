@@ -11,7 +11,7 @@ pub struct DevicePrinter {
 }
 
 impl DevicePrinter {
-    fn verify(&self, connection: &Connection) -> Result<()> {
+    pub(super) fn verify(&self, connection: &Connection) -> Result<()> {
         let valid: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM printers
                            WHERE id=?1 AND token_digest=?2 AND deleted IS NULL)",

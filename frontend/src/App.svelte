@@ -10,11 +10,24 @@
   type InvitationPreview = { owner_name: string; expires: number };
   type Recipient = { id: string; name: string; available: boolean };
   type Submission = { recipient_ids: string[]; preview_id: string; printer_ids: string[]; all: boolean; idempotency_key: string };
+  type FirmwareStatus = {
+    installed_version: string;
+    attempted_sequence: number | null;
+    attempted_version: string | null;
+    outcome: "succeeded" | "rejected" | "failed_trial" | "interrupted" | null;
+    reported_at: number;
+    watchdog_event_id: string | null;
+    watchdog_reset_count: number;
+    last_reset_reason: string | null;
+    last_progress_stage: string | null;
+    last_watchdog_reported_at: number | null;
+  };
   type Printer = {
     id: string;
     name: string;
     enabled: boolean;
     last_contact: number | null;
+    firmware: FirmwareStatus | null;
   };
   type PrinterToken = Printer & { token: string };
   type Job = {
@@ -53,6 +66,22 @@
     dateStyle: "medium",
     timeStyle: "short",
   });
+  const receiverStaleAfterSeconds = 5 * 60;
+  const firmwareReportStaleAfterSeconds = 24 * 60 * 60;
+  const firmwareOutcomeLabels: Record<NonNullable<FirmwareStatus["outcome"]>, string> = {
+    succeeded: "Update succeeded",
+    rejected: "Update rejected",
+    failed_trial: "Update rolled back",
+    interrupted: "Update interrupted",
+  };
+
+  function receiverMayBeOffline(printer: Printer) {
+    return printer.last_contact === null || Date.now() / 1000 - printer.last_contact > receiverStaleAfterSeconds;
+  }
+
+  function firmwareReportMayBeStale(firmware: FirmwareStatus) {
+    return Date.now() / 1000 - firmware.reported_at > firmwareReportStaleAfterSeconds;
+  }
 
   let screen: Screen = "connecting";
   let accountName = "";
@@ -844,11 +873,49 @@
                     <time datetime={new Date(printer.last_contact * 1000).toISOString()}>
                       {dateFormat.format(printer.last_contact * 1000)}
                     </time>
+                    {#if receiverMayBeOffline(printer)}<span class="printer-freshness"> · May be offline</span>{/if}
                   {:else}
-                    Never
+                    Never <span class="printer-freshness">· No receiver contact recorded</span>
                   {/if}
                 </dd>
               </dl>
+              <dl class="printer-firmware">
+                <dt>Installed firmware</dt>
+                {#if printer.firmware}
+                  <dd>{printer.firmware.installed_version}</dd>
+                  <dt>Latest update report</dt>
+                  <dd>
+                    {#if printer.firmware.outcome && printer.firmware.attempted_version}
+                      {firmwareOutcomeLabels[printer.firmware.outcome]} · {printer.firmware.attempted_version}
+                      {#if printer.firmware.attempted_sequence !== null} (sequence {printer.firmware.attempted_sequence}){/if}
+                    {:else}
+                      No update attempt reported
+                    {/if}
+                    <span class="printer-freshness">
+                      · Reported <time datetime={new Date(printer.firmware.reported_at * 1000).toISOString()}>
+                        {dateFormat.format(printer.firmware.reported_at * 1000)}
+                      </time>
+                      {#if firmwareReportMayBeStale(printer.firmware)} · Firmware report may be stale{/if}
+                    </span>
+                  </dd>
+                {:else}
+                  <dd>No firmware report received yet</dd>
+                  <dt>Latest update report</dt>
+                  <dd>Unavailable until the receiver reports firmware status</dd>
+                {/if}
+              </dl>
+              {#if printer.firmware && printer.firmware.watchdog_reset_count > 0}
+                <p class="printer-watchdog-warning" role="status">
+                  Receiver restarted after {printer.firmware.last_reset_reason ?? "an unexpected"} reset
+                  ({printer.firmware.watchdog_reset_count} {printer.firmware.watchdog_reset_count === 1 ? "time" : "times"}).
+                  {#if printer.firmware.last_progress_stage}
+                    Last progress stage: {printer.firmware.last_progress_stage}.
+                  {/if}
+                  {#if printer.firmware.last_watchdog_reported_at !== null}
+                    Reported {dateFormat.format(printer.firmware.last_watchdog_reported_at * 1000)}.
+                  {/if}
+                </p>
+              {/if}
               {#if editingPrinter?.id === printer.id}
                 <form onsubmit={renamePrinter}>
                   <label for={`printer-name-${printer.id}`}>Printer name</label>

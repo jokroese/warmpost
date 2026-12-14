@@ -2,6 +2,7 @@
 
 pub mod delivery;
 pub mod events;
+pub mod firmware;
 pub mod journal;
 pub mod pd01;
 

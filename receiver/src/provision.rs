@@ -96,12 +96,18 @@ impl Provisioning {
     }
 }
 
-pub async fn read(mut rx: UsbSerialJtagRx<'static, Async>, storage: &mut Storage) -> Selected {
+pub fn configured(storage: &mut Storage) -> Option<Provisioning> {
     let mut buf = [0; CONFIG_BYTES];
     let loaded = storage
         .load_config(&mut buf)
         .and_then(|n| Provisioning::parse(&buf[..n]));
     buf.fill(0);
+    loaded
+}
+
+pub async fn read(mut rx: UsbSerialJtagRx<'static, Async>, storage: &mut Storage) -> Selected {
+    let mut buf = [0; CONFIG_BYTES];
+    let loaded = configured(storage);
     if loaded.is_some() {
         println!("BOOT: send scan or provision within 5 s");
     } else {

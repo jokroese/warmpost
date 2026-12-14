@@ -1,12 +1,16 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "panic-recovery-test", feature(asm_experimental_arch))]
 
 mod clock;
+mod firmware_update;
 mod hotspot;
+mod ota_flash;
 mod printer;
 mod provision;
 mod radio_power;
 mod relay;
+mod stall;
 mod storage;
 
 use embassy_executor::Spawner;
@@ -19,7 +23,7 @@ use esp_hal::{
     psram::Psram,
     ram,
     rng::{Trng, TrngSource},
-    timer::timg::TimerGroup,
+    timer::timg::{MwdtStage, TimerGroup, TimerGroupInstance, Wdt},
     usb_serial_jtag::UsbSerialJtag,
 };
 use esp_println::println;
@@ -37,25 +41,59 @@ use warmpost_receiver::{
     journal::Record,
 };
 
-use crate::{relay::Relay, storage::Storage};
+use crate::stall::Stage;
+use crate::{firmware_update::Updater, relay::Relay, storage::Storage};
 
-esp_bootloader_esp_idf::esp_app_desc!();
+esp_bootloader_esp_idf::esp_app_desc!(
+    firmware_update::VERSION,
+    env!("CARGO_PKG_NAME"),
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
 
 // Reconcile occasionally even if a notification is lost. During normal idle
 // operation the SSE stream carries only small heartbeats, not repeated claims.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 const STREAM_RETRY_DELAY: Duration = Duration::from_secs(30);
+// The idle stream can last five minutes; printing and OTA downloads have
+// separate 90-second limits. A ten-minute watchdog catches lost progress.
+const NORMAL_WATCHDOG_SECONDS: u64 = 600;
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     // Leave headroom for TLS and BLE without running at the maximum 240 MHz.
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_160MHz));
+    let watchdog_stage = stall::watchdog_stage();
+    stall::mark(Stage::Boot);
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 132 * 1024);
 
     let timg = TimerGroup::new(peripherals.TIMG0);
     let sw = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
     esp_rtos::start(timg.timer0, sw.software_interrupt0);
+    let mut watchdog = timg.wdt;
+    // Arm before accessing local storage so early trial hangs also reset.
+    let trial_deadline = Instant::now() + Duration::from_secs(firmware_update::TRIAL_SECONDS);
+    watchdog.set_timeout(
+        MwdtStage::Stage0,
+        esp_hal::time::Duration::from_secs(firmware_update::TRIAL_SECONDS),
+    );
+    watchdog.enable();
+
+    let mut storage = Storage::open(FlashStorage::new(peripherals.FLASH)).expect("open journal");
+    let mut updater = Updater::boot(&mut storage);
+    if !updater.in_trial() {
+        watchdog.set_timeout(
+            MwdtStage::Stage0,
+            esp_hal::time::Duration::from_secs(NORMAL_WATCHDOG_SECONDS),
+        );
+        watchdog.feed();
+    }
 
     let psram = Psram::new(peripherals.PSRAM, Default::default());
     let (psram_ptr, psram_size) = psram.raw_parts();
@@ -66,7 +104,6 @@ async fn main(spawner: Spawner) {
     let raster = unsafe { core::slice::from_raw_parts_mut(psram_ptr, MAX_BYTES) };
     raster.fill(0);
 
-    let mut storage = Storage::open(FlashStorage::new(peripherals.FLASH)).expect("open journal");
     if let Some(record) = storage.record()
         && let Some(state) = record.state.interrupted_attempt()
     {
@@ -81,8 +118,13 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO0,
         esp_hal::gpio::InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
     );
+    stall::mark(Stage::Provisioning);
     let awaiting_claim = hotspot::awaiting_claim(&mut storage);
-    let selected = if hotspot::pending(&mut storage) {
+    let selected = if updater.in_trial() {
+        provision::Selected::Run(
+            provision::configured(&mut storage).expect("trial receiver configuration"),
+        )
+    } else if hotspot::pending(&mut storage) {
         provision::Selected::Setup
     } else {
         match embassy_futures::select::select(
@@ -120,9 +162,11 @@ async fn main(spawner: Spawner) {
     let config = match selected {
         provision::Selected::Run(config) => config,
         provision::Selected::Setup => {
+            watchdog.disable();
             hotspot::run(peripherals.WIFI, &mut bt, address, &mut storage, &entropy).await
         }
         provision::Selected::Scan => {
+            watchdog.disable();
             {
                 let ble: printer::Ble<'_> = ExternalController::new(
                     BleConnector::new(bt.reborrow(), Default::default()).expect("start BLE radio"),
@@ -140,6 +184,9 @@ async fn main(spawner: Spawner) {
         }
     };
     let peer = config.address().expect("provisioned PD01 address");
+    updater.set_recovery(watchdog_stage.map(|stage| stall::Recovery::new(stage, &entropy)));
+    stall::mark(Stage::Network);
+    watchdog.feed();
 
     let station = Config::Station(
         StationConfig::default()
@@ -191,12 +238,23 @@ async fn main(spawner: Spawner) {
     let tls = Tls::new(TLS_ENTROPY.init(entropy)).expect("initialise TLS");
     let relay = Relay::new(stack, tls.reference(), &config.host, &config.token);
 
+    if updater.in_trial() {
+        stall::mark(Stage::HealthContact);
+        updater.confirm(&relay, &mut storage, trial_deadline).await;
+        watchdog.set_timeout(
+            MwdtStage::Stage0,
+            esp_hal::time::Duration::from_secs(NORMAL_WATCHDOG_SECONDS),
+        );
+        watchdog.feed();
+    }
+
     if awaiting_claim
         .as_ref()
         .is_some_and(|p| p.token == config.token)
     {
         println!("SETUP: waiting for account confirmation");
         loop {
+            watchdog.feed();
             if matches!(relay.pairing_ready().await, Ok(true))
                 && hotspot::activate(&mut storage, &config).is_ok()
             {
@@ -205,7 +263,26 @@ async fn main(spawner: Spawner) {
             Timer::after_secs(5).await;
         }
     }
+    updater.report(&relay, &storage).await;
     println!("READY: verified HTTPS required for {}", config.host);
+    // Test builds stop only after trial confirmation. A watchdog reboot skips
+    // injection so the same image can reconnect and fetch its replacement.
+    #[cfg(any(feature = "watchdog-recovery-test", feature = "panic-recovery-test"))]
+    if watchdog_stage.is_none() {
+        watchdog.feed();
+        stall::mark(Stage::IdleWait);
+        #[cfg(feature = "panic-recovery-test")]
+        {
+            println!("RECOVERY TEST: IllegalInstruction; watchdog in {NORMAL_WATCHDOG_SECONDS}s");
+            // Deliberately enter the real CPU exception handler, including its
+            // interrupt masking and halt behaviour, rather than simulating it.
+            unsafe { core::arch::asm!("ill", options(noreturn)) };
+        }
+        #[cfg(not(feature = "panic-recovery-test"))]
+        println!("RECOVERY TEST: main task stalled; watchdog in {NORMAL_WATCHDOG_SECONDS}s");
+        #[cfg(not(feature = "panic-recovery-test"))]
+        core::future::pending::<()>().await;
+    }
     #[cfg(feature = "ble-lifecycle-test")]
     {
         for cycle in 1..=8 {
@@ -244,7 +321,17 @@ async fn main(spawner: Spawner) {
         core::future::pending::<()>().await;
     }
     #[cfg(not(feature = "ble-lifecycle-test"))]
-    receive(&relay, &mut storage, &mut bt, address, peer, raster).await;
+    receive(
+        &relay,
+        &mut storage,
+        &mut updater,
+        &mut watchdog,
+        &mut bt,
+        address,
+        peer,
+        raster,
+    )
+    .await;
 }
 
 #[embassy_executor::task]
@@ -252,9 +339,11 @@ async fn network(mut runner: Runner<'static, Interface<'static>>) {
     runner.run().await;
 }
 
-async fn receive(
+async fn receive<T: TimerGroupInstance>(
     relay: &Relay<'_>,
     storage: &mut Storage,
+    updater: &mut Updater,
+    watchdog: &mut Wdt<T>,
     bt: &mut esp_hal::peripherals::BT<'static>,
     address: [u8; 6],
     peer: Address,
@@ -264,6 +353,7 @@ async fn receive(
     // Terminal reports precede the next claim. The last terminal record stays
     // in flash until a different job is verified, including after a report ACK.
     loop {
+        watchdog.feed();
         if let Some(record) = storage.record()
             && record.state.terminal()
             && record.state != State::Closed
@@ -279,6 +369,7 @@ async fn receive(
             }
         }
 
+        stall::mark(Stage::Claim);
         match relay.claim(raster).await {
             Ok(Some(job)) => {
                 clock::use_authenticated_time(job.server_time);
@@ -286,6 +377,7 @@ async fn receive(
                 if let Some(record) = storage.record() {
                     if record.key.id == key.id && (record.key != key || record.state.terminal()) {
                         println!("HALT: unexpected repeat or changed raster for {}", key.id());
+                        stall::mark(Stage::Halted);
                         core::future::pending::<()>().await;
                     }
                     if record.key != key && record.state == State::Received {
@@ -334,6 +426,7 @@ async fn receive(
                         continue;
                     }
                 }
+                stall::mark(Stage::Printing);
                 let print =
                     printer::print_on_demand(bt, address, peer, pixels, job.deadline, async || {
                         if Instant::now() >= job.deadline {
@@ -371,9 +464,22 @@ async fn receive(
                 if let Some(record) = storage.record()
                     && record.state == State::Received
                 {
-                    reconcile(relay, storage, record).await;
+                    if reconcile(relay, storage, record).await {
+                        continue;
+                    }
                 }
-                match with_timeout(RECONCILE_INTERVAL, relay.wait_for_work()).await {
+                let settled = !storage.record().is_some_and(|record| {
+                    matches!(record.state, State::Received | State::Attempting)
+                });
+                let wait = if settled {
+                    stall::mark(Stage::OtaCheck);
+                    updater.check_idle(relay, storage).await;
+                    RECONCILE_INTERVAL.min(updater.delay())
+                } else {
+                    RECONCILE_INTERVAL
+                };
+                stall::mark(Stage::IdleWait);
+                match with_timeout(wait, relay.wait_for_work()).await {
                     Ok(Ok(())) | Err(_) => {}
                     Ok(Err(error)) => {
                         println!("EVENTS: {error:?}; retrying with a claim");

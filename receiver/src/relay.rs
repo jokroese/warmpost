@@ -6,7 +6,10 @@ use mbedtls_rs::{
     AuthMode, Certificate, ClientSessionConfig, Session, SessionConfig, TlsReference, X509,
 };
 use serde::Deserialize;
-use warmpost_receiver::delivery::{DeliveryStatus, Key, MAX_ROWS, ROW_BYTES, ReportOutcome, State};
+use warmpost_receiver::{
+    delivery::{DeliveryStatus, Key, MAX_ROWS, ROW_BYTES, ReportOutcome, State},
+    firmware::{ENVELOPE_BYTES, Manifest, SECTOR_BYTES, SLOT_BYTES},
+};
 
 use mbedtls_rs::io::Write as _;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,6 +35,7 @@ pub enum Error {
     Timeout,
     Request,
     Status(u16),
+    FirmwareWrite(&'static str),
 }
 
 pub struct Claim {
@@ -50,6 +54,7 @@ enum Request<'a> {
     Setup,
     Pair,
     PairStatus,
+    FirmwareStatus,
 }
 
 enum Response {
@@ -58,6 +63,7 @@ enum Response {
     Status(DeliveryStatus),
     Setup,
     Paired(bool),
+    FirmwareStatus,
 }
 
 #[derive(Deserialize)]
@@ -96,35 +102,10 @@ impl<'a> Relay<'a> {
         let mut rx = [0; 2048];
         let mut tx = [0; 1024];
         let mut raw = [0; 4096];
-        let mut socket = TcpSocket::new(self.stack, &mut rx, &mut tx);
-        with_timeout(REQUEST_TIMEOUT, async {
-            let ip = *self
-                .stack
-                .dns_query(self.host, DnsQueryType::A)
-                .await
-                .map_err(|_| Error::Dns)?
-                .first()
-                .ok_or(Error::Dns)?;
-            socket
-                .connect(IpEndpoint::new(ip, 443))
-                .await
-                .map_err(|_| Error::Connect)
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
-        let server_name =
-            CStr::from_bytes_with_nul(self.host_name.as_bytes()).map_err(|_| Error::Request)?;
-        let mut session = Session::new(
-            self.tls,
-            socket,
-            &SessionConfig::Client(ClientSessionConfig {
-                ca_chain: Some(self.ca.clone()),
-                server_name: Some(server_name),
-                auth_mode: AuthMode::Required,
-                ..ClientSessionConfig::new()
-            }),
-        )
-        .map_err(Error::Tls)?;
+        let socket = TcpSocket::new(self.stack, &mut rx, &mut tx);
+        let mut session = with_timeout(REQUEST_TIMEOUT, self.connect(socket))
+            .await
+            .map_err(|_| Error::Timeout)??;
         let (start, used, chunked) = with_timeout(REQUEST_TIMEOUT, async {
             let mut header = String::<768>::new();
             write!(header,
@@ -269,6 +250,171 @@ impl<'a> Relay<'a> {
         }
     }
 
+    pub async fn firmware_status(&self, body: &[u8]) -> Result<(), Error> {
+        match self
+            .request("/api/device/firmware/status", body, Request::FirmwareStatus)
+            .await?
+        {
+            Response::FirmwareStatus => Ok(()),
+            _ => Err(Error::Request),
+        }
+    }
+
+    pub async fn firmware_manifest(
+        &self,
+        buffer: &mut [u8; ENVELOPE_BYTES],
+    ) -> Result<Option<usize>, Error> {
+        let size = self
+            .firmware_get("/api/device/firmware/manifest", true, None, |_, bytes| {
+                buffer[..bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .await?;
+        Ok(size)
+    }
+
+    pub async fn firmware_image(
+        &self,
+        manifest: &Manifest,
+        mut write_sector: impl FnMut(u32, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<(), Error> {
+        let result = self.firmware_get(
+            &manifest.url,
+            false,
+            Some(manifest.size),
+            |offset, bytes| write_sector(offset, bytes).map_err(Error::FirmwareWrite),
+        );
+        with_timeout(Duration::from_secs(90), result)
+            .await
+            .map_err(|_| Error::Timeout)??;
+        Ok(())
+    }
+
+    async fn firmware_get(
+        &self,
+        path: &str,
+        manifest_request: bool,
+        expected_size: Option<u32>,
+        mut write_chunk: impl FnMut(u32, &[u8]) -> Result<(), Error>,
+    ) -> Result<Option<usize>, Error> {
+        let mut rx = [0; 2048];
+        let mut tx = [0; 1024];
+        let mut session = with_timeout(
+            REQUEST_TIMEOUT,
+            self.connect(TcpSocket::new(self.stack, &mut rx, &mut tx)),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let mut raw = [0; 4096];
+        let (start, used, size) = with_timeout(REQUEST_TIMEOUT, async {
+            let mut header = String::<768>::new();
+            write!(header,
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-Warmpost-Protocol: 2\r\nAccept: application/octet-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                self.host, self.token,
+            ).map_err(|_| Error::Request)?;
+            session.write_all(header.as_bytes()).await.map_err(Error::Tls)?;
+            session.flush().await.map_err(Error::Tls)?;
+            let mut used = 0;
+            loop {
+                let n = session.read(&mut raw[used..]).await.map_err(Error::Tls)?;
+                if n == 0 {
+                    return Err(Error::Connect);
+                }
+                used += n;
+                let mut fields = [httparse::EMPTY_HEADER; 32];
+                let mut response = httparse::Response::new(&mut fields);
+                match response.parse(&raw[..used]).map_err(|_| Error::Headers)? {
+                    httparse::Status::Complete(start) => {
+                        let status = response.code.ok_or(Error::Headers)?;
+                        if manifest_request && status == 204 && start == used {
+                            return Ok((start, used, None));
+                        }
+                        if status != 200 {
+                            return Err(Error::Status(status));
+                        }
+                        let size = number(response.headers, "Content-Length")?;
+                        let cap = if manifest_request { ENVELOPE_BYTES as u64 } else { u64::from(SLOT_BYTES) };
+                        if !(1..=cap).contains(&size)
+                            || expected_size.is_some_and(|expected| u64::from(expected) != size)
+                            || (used - start) as u64 > size
+                            || transfer_encoded(response.headers)
+                            || !field(response.headers, "Content-Type")?.eq_ignore_ascii_case(b"application/octet-stream")
+                            || (response.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Content-Encoding"))
+                                && !field(response.headers, "Content-Encoding")?.eq_ignore_ascii_case(b"identity"))
+                        {
+                            return Err(Error::Headers);
+                        }
+                        return Ok((start, used, Some(size as usize)));
+                    }
+                    httparse::Status::Partial if used < raw.len() => {}
+                    httparse::Status::Partial => return Err(Error::Headers),
+                }
+            }
+        }).await.map_err(|_| Error::Timeout)??;
+        let Some(size) = size else {
+            return Ok(None);
+        };
+
+        let mut chunk = [0xff; SECTOR_BYTES as usize];
+        let mut incoming = &raw[start..used];
+        let mut offset = 0usize;
+        while offset < size {
+            let len = (size - offset).min(chunk.len());
+            let mut copied = incoming.len().min(len);
+            chunk[..copied].copy_from_slice(&incoming[..copied]);
+            incoming = &incoming[copied..];
+            while copied < len {
+                let n = with_timeout(REQUEST_TIMEOUT, session.read(&mut chunk[copied..len]))
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(Error::Tls)?;
+                if n == 0 {
+                    return Err(Error::Connect);
+                }
+                copied += n;
+            }
+            let write_len = if manifest_request {
+                len
+            } else {
+                len.next_multiple_of(4)
+            };
+            chunk[len..write_len].fill(0xff);
+            write_chunk(offset as u32, &chunk[..write_len])?;
+            offset += len;
+        }
+        Ok(Some(size))
+    }
+
+    async fn connect<'b>(
+        &'b self,
+        mut socket: TcpSocket<'b>,
+    ) -> Result<Session<'b, TcpSocket<'b>>, Error> {
+        let ip = *self
+            .stack
+            .dns_query(self.host, DnsQueryType::A)
+            .await
+            .map_err(|_| Error::Dns)?
+            .first()
+            .ok_or(Error::Dns)?;
+        socket
+            .connect(IpEndpoint::new(ip, 443))
+            .await
+            .map_err(|_| Error::Connect)?;
+        let server_name =
+            CStr::from_bytes_with_nul(self.host_name.as_bytes()).map_err(|_| Error::Request)?;
+        Session::new(
+            self.tls,
+            socket,
+            &SessionConfig::Client(ClientSessionConfig {
+                ca_chain: Some(self.ca.clone()),
+                server_name: Some(server_name),
+                auth_mode: AuthMode::Required,
+                ..ClientSessionConfig::new()
+            }),
+        )
+        .map_err(Error::Tls)
+    }
+
     async fn request(
         &self,
         path: &str,
@@ -281,33 +427,11 @@ impl<'a> Relay<'a> {
     }
 
     async fn post(&self, path: &str, body: &[u8], request: Request<'_>) -> Result<Response, Error> {
-        let ip = *self
-            .stack
-            .dns_query(self.host, DnsQueryType::A)
-            .await
-            .map_err(|_| Error::Dns)?
-            .first()
-            .ok_or(Error::Dns)?;
         let mut rx = [0; 2048];
         let mut tx = [0; 1024];
-        let mut socket = TcpSocket::new(self.stack, &mut rx, &mut tx);
-        socket
-            .connect(IpEndpoint::new(ip, 443))
-            .await
-            .map_err(|_| Error::Connect)?;
-        let server_name =
-            CStr::from_bytes_with_nul(self.host_name.as_bytes()).map_err(|_| Error::Request)?;
-        let mut session = Session::new(
-            self.tls,
-            socket,
-            &SessionConfig::Client(ClientSessionConfig {
-                ca_chain: Some(self.ca.clone()),
-                server_name: Some(server_name),
-                auth_mode: AuthMode::Required,
-                ..ClientSessionConfig::new()
-            }),
-        )
-        .map_err(Error::Tls)?;
+        let mut session = self
+            .connect(TcpSocket::new(self.stack, &mut rx, &mut tx))
+            .await?;
 
         let mut header = String::<768>::new();
         write!(
@@ -369,6 +493,7 @@ async fn read_response(
     incoming: &[u8],
 ) -> Result<Response, Error> {
     match (request, status) {
+        (Request::FirmwareStatus, 204) => Ok(Response::FirmwareStatus),
         (Request::Pair, 204) if field(headers, "X-Warmpost-Pairing")? == b"registered" => {
             Ok(Response::Paired(false))
         }
