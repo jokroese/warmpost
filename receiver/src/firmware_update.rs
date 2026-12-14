@@ -58,12 +58,15 @@ impl Updater {
             next_check: Instant::now(),
             retry_secs: FIRST_RETRY_SECS,
         };
+        let has_ota_layout = storage.ota_flash().is_some();
         if let Err(error) = updater.inspect_boot(storage) {
             println!("OTA: {error}");
-            if updater.trial {
+            if updater.trial || (has_ota_layout && updater.running.is_none()) {
                 if let (Some(flash), Some(running)) = (storage.ota_flash(), updater.running) {
                     let _ = ota_flash::set_trial_state(flash, running, OtaImageState::Invalid);
                 }
+                // An unreadable selection on an OTA layout may be a trial.
+                // Keep it from reaching the delivery loop without confirmation.
                 software_reset();
             }
             updater.running = None;
@@ -91,6 +94,17 @@ impl Updater {
             )
         });
         let attempt = storage.ota_attempt()?.cloned();
+        if entry.is_some_and(|entry| {
+            matches!(entry.state, OtaImageState::Invalid | OtaImageState::Aborted)
+        }) || (entry.is_none()
+            && (running == Slot::B
+                || attempt.as_ref().is_some_and(|attempt| {
+                    attempt.phase == Phase::Armed && attempt.slot == running
+                })))
+        {
+            self.trial = true;
+            return Err("running slot has no usable boot selection");
+        }
         if self.trial {
             let entry = entry.ok_or("trial boot entry missing")?;
             if entry.state != OtaImageState::PendingVerify {
