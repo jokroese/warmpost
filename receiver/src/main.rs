@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "panic-recovery-test", feature(asm_experimental_arch))]
 
 mod clock;
 mod firmware_update;
