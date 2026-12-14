@@ -21,7 +21,7 @@ jobs:
       WARMPOST_FIRMWARE_VERSION: candidate
       WARMPOST_FIRMWARE_BUILD: ${{ github.sha }}
       WARMPOST_FIRMWARE_PUBLIC_KEY: ${{ vars.WARMPOST_FIRMWARE_PUBLIC_KEY }}
-      ESPFLASH_SKIP_UPDATE_CHECK: "1"
+      ESPFLASH_SKIP_UPDATE_CHECK: "true"
     steps:
       - uses: actions/checkout@v4
 
