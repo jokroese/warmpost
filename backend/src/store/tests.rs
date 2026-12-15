@@ -940,6 +940,42 @@ fn all_owned_uncertain_deliveries_remain_visible_above_the_recent_limit() {
 }
 
 #[test]
+fn myself_uses_selected_receiving_printer_with_or_without_all_connections() {
+    let db = Database::new();
+    let store = db.store();
+    let me = account(&store, "Me");
+    let friend = account(&store, "Friend");
+    let first = printer(&store, &me, "First");
+    let second = printer(&store, &me, "Second");
+    let friends_printer = printer(&store, &friend, "Friends");
+    connect(&store, &friend, &friends_printer, &me);
+    store.set_receiving(&me.id, Some(&second.id)).unwrap();
+    let preview = store.create_preview(&me.id, raster(), NOW).unwrap();
+    let myself = [me.id.clone()];
+    let own = store
+        .submit(&me.id, &preview, &myself, &[], false, "myself", NOW)
+        .unwrap();
+    assert_eq!(own.deliveries.len(), 1);
+    assert_eq!(own.deliveries[0].printer_id, second.id);
+    assert_ne!(own.deliveries[0].printer_id, first.id);
+    let preview = store.create_preview(&me.id, raster(), NOW).unwrap();
+    let both = store
+        .submit(&me.id, &preview, &myself, &[], true, "everyone", NOW)
+        .unwrap();
+    assert_eq!(both.deliveries.len(), 2);
+    assert!(
+        both.deliveries
+            .iter()
+            .any(|delivery| delivery.printer_id == second.id)
+    );
+    assert!(
+        both.deliveries
+            .iter()
+            .any(|delivery| delivery.printer_id == friends_printer.id)
+    );
+}
+
+#[test]
 fn person_connection_survives_switching_and_deleting_hardware() {
     let db = Database::new();
     let store = db.store();

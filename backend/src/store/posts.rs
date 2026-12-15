@@ -111,6 +111,13 @@ fn query_destinations(
         destinations = statement
             .query_map([account], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
+        if recipient_ids.contains(&account) {
+            let own_printer = connection.query_row(
+                "SELECT p.id FROM receiving r JOIN printers p ON p.id=r.printer_id AND p.owner_id=r.account_id WHERE r.account_id=?1 AND p.deleted IS NULL",
+                [account], |row| row.get::<_, String>(0)
+            ).optional()?.ok_or_else(|| ApiError::conflict("Choose a receiving printer in Settings to print for yourself."))?;
+            destinations.push(own_printer);
+        }
     } else {
         for &recipient in recipient_ids {
             let printer = connection.query_row(
@@ -238,7 +245,7 @@ impl Store {
         {
             return Err(invalid("A valid submission key is required."));
         }
-        if all && (!printer_ids.is_empty() || !recipient_ids.is_empty()) {
+        if all && (!printer_ids.is_empty() || recipient_ids.iter().any(|id| id != account)) {
             return Err(invalid("Choose all connections or selected recipients."));
         }
         let mut recipient_ids: Vec<_> = recipient_ids.iter().map(String::as_str).collect();
