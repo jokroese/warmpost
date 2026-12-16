@@ -180,8 +180,8 @@
   let tokenStatus = "";
 
   $: availableConnections = connections.filter(person => person.available);
-  $: missingRecipientIds = selectedRecipientIds.filter(id => !availableConnections.some(person => person.id === id));
-  $: hasAudience = selectedPrinterIds.length === 0 && (allConnections ? availableConnections.length > 0 : selectedRecipientIds.length > 0 && missingRecipientIds.length === 0);
+  $: missingRecipientIds = selectedRecipientIds.filter(id => id === accountId ? !receivingPrinterId : !allConnections && !availableConnections.some(person => person.id === id));
+  $: hasAudience = selectedPrinterIds.length === 0 && missingRecipientIds.length === 0 && (allConnections ? availableConnections.length > 0 || selectedRecipientIds.includes(accountId) : selectedRecipientIds.length > 0);
   $: homeHref = urlForPage(currentUrl, "home");
   $: settingsHref = urlForPage(currentUrl, "settings");
   $: if (screen === "signed-in" && page === "settings") {
@@ -322,7 +322,7 @@
   }
 
   async function refreshHome() {
-    if (!document.hidden && !connectionsRefreshing) await refreshConnections();
+    if (!document.hidden) await Promise.all([connectionsRefreshing ? undefined : refreshConnections(), printersRefreshing ? undefined : refreshPrinters()]);
   }
 
   async function startSession(response: Response, moveFocus: boolean) {
@@ -822,7 +822,7 @@
         previewId = draft.id;
       }
       const requested: Submission = {
-        recipient_ids: allConnections ? [] : [...selectedRecipientIds].sort(),
+        recipient_ids: allConnections ? selectedRecipientIds.filter(id => id === accountId) : [...selectedRecipientIds].sort(),
         preview_id: previewId,
         printer_ids: [],
         all: allConnections,
@@ -1147,6 +1147,8 @@
 
           <fieldset class="audience">
             <legend>Send to</legend>
+            <label class="choice"><input type="checkbox" bind:group={selectedRecipientIds} value={accountId} disabled={!receivingPrinterId && !selectedRecipientIds.includes(accountId)} onchange={changeAudience} /> Myself</label>
+            {#if !receivingPrinterId}<p class="field-help">Choose a receiving printer in <a href={settingsHref} onclick={(event) => followPage(event, "settings")}>Settings</a> to print for yourself.</p>{/if}
             <label class="choice"><input type="checkbox" bind:checked={allConnections} disabled={!availableConnections.length && !allConnections} onchange={changeAudience} /> All connections</label>
             {#if allConnections}
               <p class="field-help">Everyone who has allowed you to send and has chosen a receiving printer.</p>
