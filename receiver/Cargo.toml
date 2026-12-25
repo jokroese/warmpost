@@ -62,7 +62,7 @@ serde-json-core = "0.6"
 static_cell = { version = "2", optional = true }
 time = { version = "=0.3.47", default-features = false, optional = true }
 tinyrlibc = { version = "0.5", default-features = false, features = ["memchr"], optional = true }
-trouble-host = { version = "0.6", default-features = false, features = ["central", "gatt", "scan", "default-packet-pool", "default-packet-pool-mtu-255"], optional = true }
+trouble-host = { version = "0.6", default-features = false, features = ["central", "gatt", "scan", "default-packet-pool", "default-packet-pool-mtu-255", "gatt-client-notification-max-subscribers-2", "gatt-client-notification-queue-size-8"], optional = true }
 
 [profile.release]
 debug = 0
