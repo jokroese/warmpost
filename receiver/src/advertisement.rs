@@ -11,7 +11,10 @@ pub fn printer_name(mut data: &[u8]) -> Option<&str> {
             Some((0x08 | 0x09, value)) => name = core::str::from_utf8(value).unwrap_or(""),
             Some((0x02 | 0x03, value)) => {
                 service |= value
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
                     .any(|u| u == [0x30, 0xaf] || u == [0x00, 0xae])
             }
             _ => {}

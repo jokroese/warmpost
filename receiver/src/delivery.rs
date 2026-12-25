@@ -237,7 +237,10 @@ mod tests {
     fn printer_faults_cannot_replay_an_authorised_job() {
         // A failed preflight never sent print commands. Once authorised,
         // even a missing final status leaves the physical result unknown.
-        assert_eq!(State::Received.after_print_error(false), Some(State::Failed));
+        assert_eq!(
+            State::Received.after_print_error(false),
+            Some(State::Failed)
+        );
         let uncertain = State::Attempting.after_print_error(false).unwrap();
         assert_eq!(uncertain, State::Uncertain);
         assert_eq!(State::Attempting.interrupted_attempt(), Some(uncertain));

@@ -5,7 +5,8 @@ use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use heapless::Vec;
 use trouble_host::prelude::*;
-use warmpost_receiver::pd01::{Feedback, PrintStream};
+use warmpost_receiver::craftsco;
+use warmpost_receiver::pd01::{Feedback as PdFeedback, PrintStream as PdPrintStream};
 
 pub type Ble<'d> = ExternalController<BleConnector<'d>, 4>;
 pub type BleStack<'a> = trouble_host::Stack<'a, Ble<'a>, DefaultPacketPool>;
@@ -209,7 +210,8 @@ pub async fn print<'stack>(
     expires: Instant,
     begin: impl AsyncFnOnce() -> bool,
 ) -> Result<(), Error> {
-    let overall = Instant::now() + Duration::from_secs(90);
+    let started = Instant::now();
+    let overall = started + Duration::from_secs(90);
     let prep_deadline = (Instant::now() + Duration::from_secs(20)).min(expires);
     let found = [(peer.kind, &peer.addr)];
     let connect = ConnectConfig {
@@ -226,7 +228,7 @@ pub async fn print<'stack>(
 
     println!(
         "BLE: connected after {} ms",
-        (Instant::now() - (overall - Duration::from_secs(90))).as_millis()
+        (Instant::now() - started).as_millis()
     );
     let result = async {
         // The PD01 may accept the link before its ATT server is ready. Give
@@ -238,18 +240,40 @@ pub async fn print<'stack>(
             .map_err(|_| prep_error(expires, "ATT MTU"))?;
 
         let prepare_and_transfer = async {
-            let (tx, mut listener) = with_deadline(prep_deadline, discover(&client))
+            let profile = with_deadline(prep_deadline, discover(&client))
                 .await
                 .map_err(|_| prep_error(expires, "GATT discovery timeout"))?
                 .map_err(|cause| prep_error(expires, cause))?;
             if Instant::now() >= expires {
                 return Err(Error::Deferred);
             }
+            let (tx, mut listener) = match profile {
+                Profile::CraftsCo {
+                    tx,
+                    mut replies,
+                    mut status,
+                } => {
+                    // At 20 bytes per 20 ms the largest raster alone takes over 76 s.
+                    let deadline = expires.min(started + Duration::from_secs(180));
+                    return print_craftsco(
+                        &client,
+                        &conn,
+                        &tx,
+                        &mut replies,
+                        &mut status,
+                        raster,
+                        deadline,
+                        begin,
+                    )
+                    .await;
+                }
+                Profile::Pd01 { tx, listener } => (tx, listener),
+            };
             if !begin().await {
                 return Err(Error::Deferred);
             }
 
-            let mut feedback = Feedback::new();
+            let mut feedback = PdFeedback::new();
             // Process any queued flow control before we make the first write.
             observe(&mut listener, &mut feedback, Duration::from_millis(20)).await?;
             feedback.ready = false;
@@ -258,7 +282,7 @@ pub async fn print<'stack>(
                 return Err(Error::Transfer("invalid ATT MTU"));
             }
             let mut data = [0u8; 245];
-            let mut stream = PrintStream::new(raster);
+            let mut stream = PdPrintStream::new(raster);
             let mut count = 0;
             loop {
                 let n = stream.next_chunk(&mut data[..size]);
@@ -344,15 +368,260 @@ fn prep_error(deadline: Instant, message: &'static str) -> Error {
     }
 }
 
-async fn discover<'a>(
+enum Profile<'a> {
+    Pd01 {
+        tx: Characteristic<[u8]>,
+        listener: NotificationListener<'a, 512>,
+    },
+    CraftsCo {
+        tx: Characteristic<[u8]>,
+        replies: NotificationListener<'a, 512>,
+        status: NotificationListener<'a, 512>,
+    },
+}
+
+async fn print_craftsco<'a>(
     client: &'a Client<'_>,
-) -> Result<(Characteristic<[u8]>, NotificationListener<'a, 512>), &'static str> {
+    conn: &Connection<'_, DefaultPacketPool>,
+    tx: &Characteristic<[u8]>,
+    replies: &mut NotificationListener<'a, 512>,
+    status: &mut NotificationListener<'a, 512>,
+    raster: &[u8],
+    deadline: Instant,
+    begin: impl AsyncFnOnce() -> bool,
+) -> Result<(), Error> {
+    let model = crafts_query(client, tx, replies, status, craftsco::MODEL_QUERY, deadline).await?;
+    let firmware = crafts_query(
+        client,
+        tx,
+        replies,
+        status,
+        craftsco::FIRMWARE_QUERY,
+        deadline,
+    )
+    .await?;
+    if !craftsco::supported(&model, &firmware) {
+        return Err(Error::Prepare("unsupported Crafts & Co model or firmware"));
+    }
+    let state = crafts_query(
+        client,
+        tx,
+        replies,
+        status,
+        craftsco::STATUS_QUERY,
+        deadline,
+    )
+    .await?;
+    if !craftsco::idle(&state) {
+        return Err(Error::Prepare(
+            "Crafts & Co printer did not report idle status",
+        ));
+    }
+    let size = usize::from(conn.att_mtu()).saturating_sub(3).min(20);
+    if size < craftsco::INIT_PAYLOAD.len() || !conn.is_connected() {
+        return Err(Error::Prepare("Crafts & Co link unavailable"));
+    }
+    if Instant::now() >= deadline || !begin().await {
+        return Err(Error::Deferred);
+    }
+    // Reject faults queued while awaiting relay authorisation.
+    let mut feedback = craftsco::Feedback::new();
+    crafts_feedback(replies, status, &mut feedback, Duration::from_millis(1)).await?;
+    for command in [craftsco::INIT, craftsco::INIT_PAYLOAD] {
+        crafts_write(client, tx, command, deadline).await?;
+        crafts_feedback(replies, status, &mut feedback, Duration::from_millis(20)).await?;
+    }
+    // Only an acknowledgement during or after the raster counts.
+    if feedback.pending() {
+        return Err(Error::Transfer("incomplete initialisation feedback"));
+    }
+    feedback.ack = false;
+    let mut buffer = [0; 20];
+    let mut stream = craftsco::PrintStream::new(raster);
+    let mut raster_bytes = 0usize;
+    loop {
+        let count = stream.next_chunk(&mut buffer[..size]);
+        if count == 0 {
+            break;
+        }
+        crafts_write(client, tx, &buffer[..count], deadline).await?;
+        raster_bytes += count;
+        crafts_feedback(replies, status, &mut feedback, Duration::from_millis(20)).await?;
+    }
+    crafts_feedback(replies, status, &mut feedback, Duration::from_millis(500)).await?;
+    if !feedback.ack || feedback.pending() {
+        return Err(Error::Transfer(
+            "Crafts & Co raster acknowledgement missing or incomplete",
+        ));
+    }
+    for command in [
+        craftsco::FEED_PREFIX,
+        craftsco::UNKNOWN_END_MARKER,
+        craftsco::ENDING_COMMAND,
+    ] {
+        crafts_write(client, tx, command, deadline).await?;
+        crafts_feedback(replies, status, &mut feedback, Duration::from_millis(20)).await?;
+    }
+    crafts_feedback(replies, status, &mut feedback, Duration::from_secs(1)).await?;
+    let final_state = crafts_query(
+        client,
+        tx,
+        replies,
+        status,
+        craftsco::STATUS_QUERY,
+        deadline,
+    )
+    .await
+    .map_err(|_| Error::Transfer("Crafts & Co final status query failed"))?;
+    if !craftsco::idle(&final_state) {
+        return Err(Error::Transfer(
+            "Crafts & Co printer did not return to idle",
+        ));
+    }
+    if feedback.fault.is_some() || feedback.pending() || !conn.is_connected() {
+        return Err(Error::Transfer("Crafts & Co fault or incomplete feedback"));
+    }
+    println!("Crafts & Co: {raster_bytes} raster bytes submitted, ACK and idle status observed");
+    Ok(())
+}
+
+async fn crafts_query<'a>(
+    client: &Client<'_>,
+    tx: &Characteristic<[u8]>,
+    replies: &mut NotificationListener<'a, 512>,
+    status: &mut NotificationListener<'a, 512>,
+    command: &[u8],
+    deadline: Instant,
+) -> Result<heapless::Vec<u8, 128>, Error> {
+    crafts_write(client, tx, command, deadline)
+        .await
+        .map_err(|_| Error::Prepare("Crafts & Co query write failed"))?;
+    Timer::after_millis(20).await;
+    let reply_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let mut collected = heapless::Vec::<u8, 128>::new();
+    // Only FF01 fragments extend the quiet window. FF03 can be busy
+    // throughout the query and carries no part of the reply.
+    let mut quiet_until = None;
+    loop {
+        let until = quiet_until.unwrap_or(reply_deadline).min(reply_deadline);
+        if Instant::now() >= until {
+            if until < reply_deadline {
+                return Ok(collected);
+            }
+            return Err(Error::Prepare("Crafts & Co query timed out"));
+        }
+        match with_deadline(until, select(replies.next(), status.next())).await {
+            Ok(Either::First(note)) => {
+                collected
+                    .extend_from_slice(note.as_ref())
+                    .map_err(|_| Error::Prepare("Crafts & Co reply too large"))?;
+                quiet_until = Some(Instant::now() + Duration::from_millis(150));
+            }
+            Ok(Either::Second(_)) | Err(_) => continue,
+        }
+    }
+}
+
+async fn crafts_write(
+    client: &Client<'_>,
+    tx: &Characteristic<[u8]>,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        return Err(Error::Transfer("Crafts & Co transfer expired"));
+    }
+    with_deadline(
+        deadline.min(Instant::now() + Duration::from_secs(5)),
+        client.write_characteristic_without_response(tx, bytes),
+    )
+    .await
+    .map_err(|_| Error::Transfer("Crafts & Co write timeout"))?
+    .map_err(|_| Error::Transfer("Crafts & Co write submission"))
+}
+
+async fn crafts_feedback<'a>(
+    replies: &mut NotificationListener<'a, 512>,
+    status: &mut NotificationListener<'a, 512>,
+    feedback: &mut craftsco::Feedback,
+    duration: Duration,
+) -> Result<(), Error> {
+    if duration == Duration::from_millis(0) {
+        return Ok(());
+    }
+    let end = Instant::now() + duration;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left == Duration::from_millis(0) {
+            return Ok(());
+        }
+        match with_timeout(left, select(replies.next(), status.next())).await {
+            Ok(Either::First(note)) => feedback
+                .accept(note.as_ref())
+                .map_err(|_| Error::Transfer("invalid Crafts & Co feedback"))?,
+            Ok(Either::Second(_)) => {}
+            Err(_) => return Ok(()),
+        }
+        if feedback.fault.is_some() {
+            return Err(Error::Transfer("Crafts & Co printer fault"));
+        }
+    }
+}
+
+async fn discover<'a>(client: &'a Client<'_>) -> Result<Profile<'a>, &'static str> {
     let services = client.services().await.map_err(|error| {
         println!("GATT: primary service discovery {error:?}");
         "service discovery"
     })?;
-    let mut pair = None;
+    let mut pd01 = None;
+    let mut craftsco_profile = None;
     for service in &services {
+        if service.uuid() == Uuid::new_short(0xff00) {
+            let Some(tx_handle) = characteristic_handle(client, service, 0xff02).await? else {
+                continue;
+            };
+            let Some(rx_handle) = characteristic_handle(client, service, 0xff01).await? else {
+                continue;
+            };
+            let Some(status_handle) = characteristic_handle(client, service, 0xff03).await? else {
+                continue;
+            };
+            let characteristics = client
+                .characteristics::<24>(service)
+                .await
+                .map_err(|error| {
+                    println!("GATT: Crafts & Co characteristic listing {error:?}");
+                    "Crafts & Co characteristic discovery"
+                })?;
+            let mut tx = None;
+            let mut rx = None;
+            let mut status = None;
+            for characteristic in characteristics {
+                if characteristic.handle == tx_handle
+                    && characteristic
+                        .props
+                        .any(&[CharacteristicProp::WriteWithoutResponse])
+                {
+                    tx = Some(characteristic);
+                } else if characteristic.handle == rx_handle
+                    && characteristic.props.any(&[CharacteristicProp::Notify])
+                    && characteristic.cccd_handle.is_some()
+                {
+                    rx = Some(characteristic);
+                } else if characteristic.handle == status_handle
+                    && characteristic.props.any(&[CharacteristicProp::Notify])
+                    && characteristic.cccd_handle.is_some()
+                {
+                    status = Some(characteristic);
+                }
+            }
+            if let (Some(tx), Some(rx), Some(status)) = (tx, rx, status) {
+                if craftsco_profile.replace((tx, rx, status)).is_some() {
+                    return Err("multiple Crafts & Co profiles");
+                }
+            }
+            continue;
+        }
         let Some(tx_handle) = characteristic_handle(client, service, 0xae01).await? else {
             continue;
         };
@@ -390,18 +659,36 @@ async fn discover<'a>(
             }
         }
         if let (Some(tx), Some(rx)) = (tx, rx) {
-            if pair.replace((tx, rx)).is_some() {
+            if pd01.replace((tx, rx)).is_some() {
                 return Err("multiple PD01 profiles");
             }
             println!("GATT: PD01 AE01/AE02 in service {:?}", service.uuid());
         }
     }
-    let (tx, rx) = pair.ok_or("AE01/AE02 profile absent")?;
+    if pd01.is_some() && craftsco_profile.is_some() {
+        return Err("multiple printer profiles");
+    }
+    if let Some((tx, rx, status)) = craftsco_profile {
+        let replies = client.subscribe(&rx, false).await.map_err(|error| {
+            println!("GATT: FF01 notification subscription {error:?}");
+            "Crafts & Co reply notification subscription"
+        })?;
+        let status = client.subscribe(&status, false).await.map_err(|error| {
+            println!("GATT: FF03 notification subscription {error:?}");
+            "Crafts & Co status notification subscription"
+        })?;
+        return Ok(Profile::CraftsCo {
+            tx,
+            replies,
+            status,
+        });
+    }
+    let (tx, rx) = pd01.ok_or("printer profile absent")?;
     let listener = client.subscribe(&rx, false).await.map_err(|error| {
         println!("GATT: AE02 notification subscription {error:?}");
         "notification subscription"
     })?;
-    Ok((tx, listener))
+    Ok(Profile::Pd01 { tx, listener })
 }
 
 async fn characteristic_handle(
@@ -438,7 +725,7 @@ async fn characteristic_handle(
 
 async fn observe(
     listener: &mut NotificationListener<'_, 512>,
-    feedback: &mut Feedback,
+    feedback: &mut PdFeedback,
     duration: Duration,
 ) -> Result<(), Error> {
     let end = Instant::now() + duration;

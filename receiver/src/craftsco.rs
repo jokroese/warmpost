@@ -14,6 +14,22 @@ pub const FEED_PREFIX: &[u8] = &[0x1b, 0x4a, 0x50];
 pub const UNKNOWN_END_MARKER: &[u8] = &[0x1b, 0xbb, 0xbb];
 pub const ENDING_COMMAND: &[u8] = &[0x10, 0xff, 0xf1, 0x45];
 
+/// Match only the measured unit's identity. The reference sender strips
+/// padding at either end of text replies, never within the identifier.
+pub fn supported(model: &[u8], firmware: &[u8]) -> bool {
+    fn text(bytes: &[u8]) -> &str {
+        core::str::from_utf8(bytes)
+            .unwrap_or_default()
+            .trim_matches(['\0', '\r', '\n', ' '])
+    }
+    text(model) == "D1_LJ20C_KS" && text(firmware) == "V3.1.10"
+}
+
+/// A status query has a one-byte reply. Do not apply text trimming here.
+pub fn idle(status: &[u8]) -> bool {
+    status == [0]
+}
+
 const TAIL: [u8; ROW_BYTES] = [0; ROW_BYTES];
 
 /// Streams the GS v 0 raster and required blank tail row without copying the
@@ -153,6 +169,19 @@ mod tests {
         }
         assert_eq!(offset, out.len());
         out
+    }
+
+    #[test]
+    fn preflight_requires_exact_profile_and_single_idle_byte() {
+        assert!(supported(b"D1_LJ20C_KS\0", b"V3.1.10\r\n"));
+        assert!(!supported(b"D1_LJ20C", b"V3.1.10"));
+        assert!(!supported(b"D1_LJ20C_KS", b"V3.1.11"));
+        assert!(!supported(b"D1_LJ20C_KS", b"V3.1.10\xff\x04"));
+        assert!(idle(&[0]));
+        assert!(!idle(&[]));
+        assert!(!idle(&[0, 0]));
+        assert!(!idle(&[4]));
+        assert!(!idle(b"OK"));
     }
 
     #[test]
