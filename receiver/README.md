@@ -25,10 +25,46 @@ The USB instructions below are for firmware installation and development.
 
 
 This receiver waits for work from one provisioned Warmpost relay and transmits accepted
-384-dot raster v1 deliveries to one configured PD01 over BLE. Use one receiver
+384-dot raster v1 deliveries to one configured PD01 or Crafts & Co 4777 over BLE. Use one receiver
 per printer. The firmware uses `no_std` Rust, esp-hal, esp-radio, Embassy,
 Trouble and the portable Mbed TLS library. The ESP-IDF application descriptor and bootloader use Espressif's
 flash image format. The application runs without the ESP-IDF runtime.
+
+## Crafts & Co 4777
+
+Switch the printer on, load continuous paper, close the lid and disconnect other
+printer apps. Select `CRAFTS&CO|4777_BLE` during setup. The receiver saves the
+Bluetooth address as usual and identifies the protocol when connecting. Existing
+PD01 receivers keep their settings.
+
+The reference is one battery-powered 4777 tested in thermal-lab. Only model
+`D1_LJ20C_KS` with firmware `V3.1.10` is accepted. Printing while charging and
+availability after long idle periods remain unverified. The ESP32 integration
+still needs a physical trial.
+
+The receiver checks the model, firmware and idle status before asking the relay
+for permission to print. It writes commands to FF02 on service FF00 and handles
+FF01 replies separately from FF03 notifications. The raster uses the same
+384-dot rows as the preview. The receiver declares and sends one additional
+blank row to protect the final content row. The 1,600-row post limit stays
+unchanged. At 20 bytes per write and 20 ms between writes, a full strip takes
+at least 77 seconds including the extra row and control commands.
+
+A successful transfer requires a raster acknowledgement and a final idle
+status. The reference printer did not send a separate ending acknowledgement.
+Inspect the paper before deciding what to do with an uncertain delivery.
+
+### Physical release checks
+
+1. Pair the 4777 through the hotspot. Send two consecutive posts without
+   restarting the receiver. Send the same text and image to an already paired
+   PD01. Check orientation, final lines, feed and the absence of duplicates.
+2. Send a 384 × 1,600 dot raster with a visible mark on the last row. Verify the
+   declared height of 1,601 rows in the stream, inspect the mark on paper and
+   record elapsed time and final status. Investigate any loss before release.
+3. With the printer off, confirm no attempt is authorised. Interrupt Bluetooth
+   after printing begins on a separate test. Confirm the delivery becomes
+   uncertain and restarting the receiver does not print it again.
 
 ## Build and inspect
 
@@ -94,14 +130,14 @@ If a manual BOOT/RST recovery was needed, release BOOT before unplugging and
 reconnecting USB to start the app.
 
 In scan mode the receiver inspects advertisements for 12 seconds. It has no
-Wi-Fi or BLE connection in this mode. Identify the PD01 by comparing scans
+Wi-Fi or BLE connection in this mode. Identify the printer by comparing scans
 with the printer switched off and on, and record the printed address and
 `public` or `random` address type. Switch the printer on, close other printer
 clients and leave loaded continuous paper in place. The receiver never
 selects the printer by name or signal strength.
 
 Sign in to your Warmpost account. Open **Printers**, enter
-a name for the PD01 and select **Add printer**. Copy the one-time device
+a name for the printer and select **Add printer**. Copy the one-time device
 token for the receiver assigned to that printer.
 
 Create an ignored `provisioning.json` file with the following fields and

@@ -2,7 +2,7 @@
 
 Send text and images to connected people's thermal printers from anywhere.
 
-Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web Worker, an Axum server with SQLite, a Better Auth service, and Rust firmware for an ESP32-S3 SuperMini. The browser uploads the packed monochrome raster after previewing locally. Each receiver fetches its deliveries over Wi-Fi and sends them to a PD01 over Bluetooth. The printer must already be on.
+Warmpost has a Svelte composer, a shared Rust renderer running in a browser Web Worker, an Axum server with SQLite, a Better Auth service, and Rust firmware for an ESP32-S3 SuperMini. The browser uploads the packed monochrome raster after previewing locally. Each receiver fetches its deliveries over Wi-Fi and sends them over Bluetooth to a PD01 or a [Crafts & Co 4777](receiver/README.md#crafts--co-4777). The printer must already be on.
 
 ## Accounts and connections
 
