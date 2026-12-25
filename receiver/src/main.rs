@@ -183,7 +183,7 @@ async fn main(spawner: Spawner) {
             return;
         }
     };
-    let peer = config.address().expect("provisioned PD01 address");
+    let peer = config.address().expect("provisioned printer address");
     updater.set_recovery(watchdog_stage.map(|stage| stall::Recovery::new(stage, &entropy)));
     stall::mark(Stage::Network);
     watchdog.feed();
@@ -448,7 +448,7 @@ async fn receive<T: TimerGroupInstance>(
                     Err(error) => {
                         match error {
                             printer::Error::Prepare(cause) | printer::Error::Transfer(cause) => {
-                                println!("PD01 {}: {cause}", key.id());
+                                println!("Printer {}: {cause}", key.id());
                             }
                             printer::Error::Deferred => {}
                         }

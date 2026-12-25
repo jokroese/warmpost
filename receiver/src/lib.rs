@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod advertisement;
 pub mod delivery;
 pub mod events;
 pub mod firmware;

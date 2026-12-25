@@ -474,30 +474,9 @@ pub async fn discover_nearby(
     impl EventHandler for Found {
         fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
             for report in reports.flatten() {
-                let mut name = "";
-                let mut service = false;
-                let mut data = report.data;
-                while let Some((&len, rest)) = data.split_first() {
-                    let Some((field, tail)) = rest.split_at_checked(usize::from(len)) else {
-                        break;
-                    };
-                    match field.split_first() {
-                        Some((0x08 | 0x09, value)) => {
-                            name = core::str::from_utf8(value).unwrap_or("")
-                        }
-                        Some((0x02 | 0x03, value)) => {
-                            service |= value
-                                .chunks_exact(2)
-                                .any(|u| u == [0x30, 0xaf] || u == [0x00, 0xae])
-                        }
-                        _ => {}
-                    }
-                    data = tail;
-                }
-                // Supported PD01 family only; do not offer every nearby BLE device.
-                if !service && !name.starts_with("PD01") {
+                let Some(name) = warmpost_receiver::advertisement::printer_name(report.data) else {
                     continue;
-                }
+                };
                 let address = Address {
                     kind: report.addr_kind,
                     addr: report.addr,
